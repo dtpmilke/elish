@@ -1,7 +1,7 @@
 name: Elish provider ARM64
 on:
   push:
-    branches: [feat/elish-board-provider, feat/elish-provider-ci, feat/elish-hfi-five]
+    branches: [feat/elish-board-provider, feat/elish-provider-ci, feat/elish-hfi-five, feat/elish-hfi-dual]
     paths:
       - '.github/workflows/elish-provider.yml'
       - 'work/tasks/a650-board-link/src/**'
@@ -55,6 +55,8 @@ jobs:
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
           set "INC=%RUNNER_TEMP%\kit\Include\10.0.26100.0"
           set FLAGS=/nologo /std:c11 /W4 /WX /D_AMD64_ /external:W0 /external:I"%INC%\km" /external:I"%INC%\shared" /external:I"%INC%\um"
+          cl %FLAGS% /DELISH_DUAL_HFI tests\test_hfi_dual.c src\a650_hfi.c /Fe:hfi.exe || exit /b 1
+          hfi.exe || exit /b 1
           cl %FLAGS% tests\test_apss_wdk.c src\rpmh_boot.c src\ddr_owner.c /Fe:apss.exe || exit /b 1
           apss.exe || exit /b 1
           cl %FLAGS% tests\test_mmu1.c src\a650_gmu_domain.c /Fe:mmu.exe || exit /b 1

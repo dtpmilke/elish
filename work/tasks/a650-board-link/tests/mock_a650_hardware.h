@@ -637,6 +637,10 @@ static int TestCapturedQueueHeaders(const char *path)
     CHECK(fread(header, sizeof(ULONG), 36, f) == 36 && fgetc(f)==EOF);
     CHECK(fclose(f)==0);
     ElishInitHfiQueues(queues, 0x60005000);
+#ifdef ELISH_DUAL_HFI
+    CHECK(queues[7]==0x60006000 && queues[19]==0x60007000);
+    puts("PASS dual HFI: synthetic page offsets (q118 applies only to FWT4B)");
+#else
     CHECK(queues[0]==0x20 && queues[1]==42 && queues[2]==6 &&
           queues[3]==12 && queues[4]==3 && queues[5]==3);
     for (ULONG i=0;i<3;i++) {
@@ -645,6 +649,7 @@ static int TestCapturedQueueHeaders(const char *path)
         CHECK(!queues[16+i*12] && !queues[17+i*12]);
     }
     puts("PASS FWT4B: 30 queue fields match captured q118, six live cursors reset");
+#endif
     return 0;
 }
 
@@ -703,11 +708,11 @@ static int PortSendHfi(void *context, const uint32_t *packet, size_t size)
             return -1;
         for (unsigned j = 0; j < size; ++j) {
             const unsigned at = (positions[i]+j) & 1023u;
-            if (queues[44+at] != capture[at])
+            if (queues[MOCK_CMD+at] != capture[at])
                 return -1;
         }
         ++hw.sent;
-        ULONG *reply = &queues[1068+queues[29]];
+        ULONG *reply = &queues[MOCK_ACK+queues[29]];
         memcpy(reply, &capture[1024+queues[29]], 4*sizeof(ULONG));
         if (hw.fail_at == hw.sent) {
             if (hw.fail_kind == 2) reply[2] = 1;
@@ -1385,7 +1390,7 @@ static int TestNativePort(const A650HardwarePort *template_port, DXGKRNL_INTERFA
     CHECK(!port.start(&native_fixture, A650_ENGINE_GMU, NULL, &plan) && live_iovas == 6);
     CHECK(!port.start(&native_fixture, A650_ENGINE_HFI, NULL, NULL));
     const uint32_t packet[] = {0x0010020a, 0};
-    CHECK(!port.send_hfi(&native_fixture, packet, 2) && gmu_hfi[44] == packet[0] && stage_parent[0x1e650/4] == 1);
+    CHECK(!port.send_hfi(&native_fixture, packet, 2) && gmu_hfi[MOCK_CMD] == packet[0] && stage_parent[0x1e650/4] == 1);
     uint32_t response[4];
     size_t count = 1;
     CHECK(!port.receive_hfi(&native_fixture, response, 4, &count) && !count);

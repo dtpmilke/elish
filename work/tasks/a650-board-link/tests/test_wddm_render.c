@@ -457,6 +457,13 @@ static int CreateTestOwner(PVOID adapter, HANDLE *device, HANDLE *child)
     return 0;
 }
 
+#ifdef ELISH_DUAL_HFI
+#define MOCK_CMD 1024u
+#define MOCK_ACK 2048u
+#else
+#define MOCK_CMD 44u
+#define MOCK_ACK 1068u
+#endif
 #include "mock_a650_windows_io.h"
 #include "mock_wdk_map.h"
 #include "mock_a650_hardware.h"

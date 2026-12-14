@@ -434,7 +434,7 @@ static void SimDelay(void *context, uint32_t us)
         }
         stage_parent[0x1e600/4] = 1;
         if (gmu_hfi[17] != gmu_hfi[16] && sim_ack < (sim_five?5u:6u)) {
-            const ULONG *cmd = &gmu_hfi[44+gmu_hfi[16]];
+            const ULONG *cmd = &gmu_hfi[MOCK_CMD+gmu_hfi[16]];
             const unsigned ids[]={3,4,14,30,10,30};
             const unsigned fiveIds[]={4,3,14,10,30},fiveSizes[]={59,160,2,1,4};
             unsigned length=sim_five?fiveSizes[sim_ack]:sizes[sim_ack];
@@ -462,7 +462,7 @@ static void SimDelay(void *context, uint32_t us)
                 } else if (cmd[1]) hw.bad_order=TRUE;
             } else if (memcmp(cmd,sim_tx[sim_ack],sizes[sim_ack]*sizeof(*cmd))) hw.bad_order=TRUE;
             gmu_hfi[16] = gmu_hfi[17];
-            ULONG *ack=&gmu_hfi[1068+gmu_hfi[29]];
+            ULONG *ack=&gmu_hfi[MOCK_ACK+gmu_hfi[29]];
             ack[0]=0x10300u | (cmd[0]&0xffu);
             ack[1]=cmd[0];
             ack[2]=(sim_five && reject_five==sim_ack+1u) ? 1u : 0u;
@@ -1224,8 +1224,11 @@ static int TestPlatformOwner(const A650HardwarePort *late, DXGKRNL_INTERFACE *dx
     sim_packets = 0;
     CHECK(callbacks.DxgkDdiStartDevice(device, &start, &ddi, &sources, &children) == STATUS_SUCCESS);
     CHECK(sim_packets == 2 && sim_ack == 6 && live_iovas == 6 && aggregate.clients[0].peak == 1171875000);
-    CHECK(stage_parent[0x1e400/4]==0x60001003 && stage_parent[0x1e614/4]==0x60005000 &&
-          gmu_hfi[7]==0x600050b0 && gmu_hfi[19]==0x600060b0 && gmu_hfi[31]==0x600070b0);
+    CHECK(stage_parent[0x1e400/4]==0x60001003 && stage_parent[0x1e614/4]==0x60005000);
+    CHECK(gmu_hfi[7]==0x60005000+4*MOCK_CMD && gmu_hfi[19]==0x60005000+4*MOCK_ACK);
+#ifndef ELISH_DUAL_HFI
+    CHECK(gmu_hfi[31]==0x600070b0);
+#endif
     CHECK(filter.owner.port.irq.vector && filter.owner.port.irq.affinity && stage_gpu[A650_RBBM_INT_MASK]==0x100200u);
     MDL linkedMdl;
     HANDLE linkedDevice = NULL;

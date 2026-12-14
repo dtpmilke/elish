@@ -74,6 +74,12 @@ if ((Get-FileHash $q118).Hash -ne 'A6E71EC2627CC3A7ECE0A87437615F5EC78266945DF24
 }
 & $renderExe $gmuFixture $sqeFixture $capture $boardReference $q118
 if ($LASTEXITCODE -ne 0) { throw "render-only DDI mock tests failed: $LASTEXITCODE" }
+$dualExe = Join-Path $PSScriptRoot 'test_wddm_dual.exe'
+$dualCmd = $renderCmd.Replace($renderExe, $dualExe).Replace(' /std:c11', ' /std:c11 /DELISH_DUAL_HFI')
+& cmd.exe /d /s /c $dualCmd
+if ($LASTEXITCODE) { throw 'dual HFI compile failed' }
+& $dualExe $gmuFixture $sqeFixture $capture $boardReference $q118
+if ($LASTEXITCODE) { throw 'dual HFI mock failed' }
 
 $armCmd = 'call "{0}" -arch=arm64 -host_arch=x64 && cl.exe /nologo /std:c11 /W4 /WX /c "{1}" /Fo:"{2}"' -f $vsdev, $hw, $arm64Obj
 & cmd.exe /d /s /c $armCmd

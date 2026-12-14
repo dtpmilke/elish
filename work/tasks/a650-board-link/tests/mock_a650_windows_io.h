@@ -658,9 +658,15 @@ static int TestCm3Boot(void)
           parent[0x1e614 / 4] == powered.domain.boot.hfi_iova);
     CHECK(!gmu_log[sizeof(gmu_log)-1] && powered.domain.boot.log_iova == 0x60005000);
     puts("PASS GMU log: 16 KiB, both overlap directions, upper bound, zero tail, encoded VA 60005003");
+#ifdef ELISH_DUAL_HFI
+    CHECK(!hfi[0] && hfi[1]==30 && hfi[2]==6 && hfi[3]==12 && hfi[4]==2 && hfi[5]==2);
+    CHECK(hfi[7]==0x60002000 && hfi[19]==0x60003000 && !hfi[30]);
+    CHECK(hfi[8]==0xa00 && hfi[20]==0xa01 && hfi[14]==1 && hfi[26]==1);
+#else
     CHECK(hfi[0] == 0x20 && hfi[1] == 42 && hfi[2] == 6 && hfi[3] == 12 && hfi[4] == 3 && hfi[5] == 3);
     CHECK(hfi[7] == 0x600010b0 && hfi[19] == 0x600020b0 && hfi[31] == 0x600030b0);
     CHECK(hfi[8] == 0x100 && hfi[20] == 0x101 && hfi[32] == 0x102 && hfi[9] == 1024);
+#endif
     CHECK(ops.start_hfi(&maps) == STATUS_SUCCESS && parent[0x1e618 / 4] == 1);
     hfi[16] = 4;
     hfi[17] = 1020;
@@ -668,15 +674,15 @@ static int TestCm3Boot(void)
     CHECK(ops.send_hfi(&maps, hfi, command, 5) == STATUS_BUFFER_TOO_SMALL && !parent[0x1e650 / 4]);
     hfi[16] = 8;
     CHECK(ops.send_hfi(&maps, hfi, command, 5) == STATUS_SUCCESS && parent[0x1e650 / 4] == 1);
-    CHECK(hfi[17] == 4 && hfi[1064] == command[0] && hfi[44] == 4 && hfi[45] == 0xfafafafa);
+    CHECK(hfi[17] == 4 && hfi[MOCK_CMD+1020] == command[0] && hfi[MOCK_CMD] == 4 && hfi[MOCK_CMD+1] == 0xfafafafa);
 
     hfi[28] = 1020;
     hfi[29] = 0;
-    hfi[2088] = 0x0005057e;
-    hfi[2089] = command[0];
-    hfi[2090] = 0;
-    hfi[2091] = 3;
-    hfi[1068] = 4;
+    hfi[MOCK_ACK+1020] = 0x0005057e;
+    hfi[MOCK_ACK+1021] = command[0];
+    hfi[MOCK_ACK+1022] = 0;
+    hfi[MOCK_ACK+1023] = 3;
+    hfi[MOCK_ACK] = 4;
     ULONG reply[5], count;
     CHECK(ops.receive_hfi(hfi, reply, 5, &count) == STATUS_DATA_ERROR && hfi[28] == 1020 && !count);
     hfi[29] = 4;

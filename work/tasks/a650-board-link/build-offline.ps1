@@ -2,10 +2,12 @@ param(
     [ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64',
     [ValidateSet('none', 'baseline', 'lifecycle', 'poststart', 'caps')][string]$QemuMode = 'none',
     [switch]$AcpiGpu0,
-    [switch]$RenderOnly
+    [switch]$RenderOnly,
+    [switch]$DualHfi
 )
 
 $ErrorActionPreference = 'Stop'
+if ($DualHfi -and !$RenderOnly) { throw 'DualHfi requires RenderOnly' }
 
 $task = $PSScriptRoot
 $kit = 'C:\Program Files (x86)\Windows Kits\10'
@@ -43,6 +45,7 @@ if ($QemuMode -ne 'none') {
 $hasLifecycle = $QemuMode -in @('lifecycle', 'poststart', 'caps')
 $extraDefines = if ($QemuMode -eq 'caps') { '/DELISH_QEMU_PCI_LIFECYCLE /DELISH_QEMU_REPORT_CAPS' } elseif ($hasLifecycle) { '/DELISH_QEMU_PCI_LIFECYCLE' } else { '' }
 if ($AcpiGpu0) { $extraDefines = '/DELISH_LOG_POST_HANDOFF' }
+if ($DualHfi) { $extraDefines += ' /DELISH_DUAL_HFI' }
 $sys = Join-Path $out "$name.unsigned.sys"
 $map = Join-Path $out "$name.map"
 $packageSys = Join-Path $package "$name.sys"

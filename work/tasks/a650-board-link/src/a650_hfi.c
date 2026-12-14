@@ -26,30 +26,38 @@ typedef struct HfiTable {
     ULONG header_words;
     ULONG queues;
     ULONG active;
-    HfiQueueHeader queue[3];
+    HfiQueueHeader queue[ELISH_HFI_QUEUES];
 } HfiTable;
 
 C_ASSERT(FIELD_OFFSET(HfiTable, queue) == 24);
 C_ASSERT(sizeof(HfiQueueHeader) == 48);
+#ifdef ELISH_DUAL_HFI
+C_ASSERT(sizeof(HfiTable) == 120);
+C_ASSERT(sizeof(HfiTable) <= ELISH_HFI_RING_BASE);
+#else
 C_ASSERT(sizeof(HfiTable) == 168);
 C_ASSERT(ELISH_HFI_RING_BASE == ((sizeof(HfiTable)+15u)&~15u));
-C_ASSERT(ELISH_HFI_RING_BASE + 3u*ELISH_HFI_PAGE_BYTES <= ELISH_HFI_BYTES);
+#endif
+C_ASSERT(ELISH_HFI_RING_BASE + ELISH_HFI_QUEUES*ELISH_HFI_PAGE_BYTES <= ELISH_HFI_BYTES);
 
 void ElishInitHfiQueues(PVOID memory, ULONG iova)
 {
     HfiTable *table = memory;
     RtlZeroMemory(memory, ELISH_HFI_BYTES);
-    table->version = 0x20;
+    table->version = ELISH_HFI_VERSION;
     table->table_words = sizeof(*table) / sizeof(ULONG);
     table->first_header = FIELD_OFFSET(HfiTable, queue) / sizeof(ULONG);
     table->header_words = sizeof(HfiQueueHeader) / sizeof(ULONG);
     table->queues = table->active = RTL_NUMBER_OF(table->queue);
 
-    for (ULONG i = 0; i < table->queues; ++i) {
+    for (ULONG i = 0; i < ELISH_HFI_QUEUES; ++i) {
         HfiQueueHeader *header = &table->queue[i];
         header->enabled = 1;
         header->iova = iova + ELISH_HFI_RING_BASE + i * ELISH_HFI_PAGE_BYTES;
-        header->type = (1u << 8) | i;
+        header->type = ELISH_HFI_TYPE | i;
+#ifdef ELISH_DUAL_HFI
+        header->rx_request = 1;
+#endif
         header->words = HFI_RING_WORDS;
         header->rx_watermark = header->tx_watermark = 1;
     }
