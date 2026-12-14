@@ -1,0 +1,37 @@
+name: Elish provider ARM64
+on:
+  push:
+    branches: [feat/elish-board-provider]
+    paths:
+      - '.github/workflows/elish-provider.yml'
+      - 'work/tasks/a650-board-link/src/**'
+      - 'work/tasks/a650-board-link/tests/check-provider.ps1'
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: work/tasks/a650-board-link
+      - name: Prepare ARM64 headers
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:RUNNER_TEMP 'wdk'
+          nuget install Microsoft.Windows.WDK.ARM64 -Version 10.0.26100.6584 -Source https://api.nuget.org/v3/index.json -OutputDirectory $dir -NonInteractive
+          if ($LASTEXITCODE) { throw 'NuGet restore failed' }
+          $inc = Join-Path $env:RUNNER_TEMP 'kit\Include\10.0.26100.0'
+          $sdk = 'C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0'
+          New-Item -ItemType Directory -Force $inc | Out-Null
+          Copy-Item "$sdk\*" $inc -Recurse
+          $km = Get-ChildItem $dir -Filter ntddk.h -File -Recurse | Where-Object { $_.Directory.Name -eq 'km' } | Select-Object -First 1
+          if (!$km) { throw 'WDK headers not found' }
+          Copy-Item "$($km.Directory.Parent.FullName)\*" $inc -Recurse -Force
+      - name: Compile and inspect library
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=arm64 -host_arch=x64 || exit /b 1
+          powershell -NoProfile -File work\tasks\a650-board-link\tests\check-provider.ps1 -Kit "%RUNNER_TEMP%\kit"
