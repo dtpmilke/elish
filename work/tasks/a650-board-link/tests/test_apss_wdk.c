@@ -1,3 +1,4 @@
+#include "../src/elish_native_power.h"
 #include "../src/elish_apss_wdk.h"
 #include <assert.h>
 #include <stdio.h>
@@ -119,18 +120,18 @@ static int ClaimWorker(void *arg)
 {
     return test_io.claim(test_io.context, 21, arg);
 }
-static unsigned held;
+static unsigned ownerLockHeld;
 static int EnterOwner(void *context)
 {
     assert(context == &transport && !lock_depth);
-    if (held) return -1;
-    held = 1;
+    if (ownerLockHeld) return -1;
+    ownerLockHeld = 1;
     return 0;
 }
 static void LeaveOwner(void *context)
 {
-    assert(context == &transport && !lock_depth && held);
-    held = 0;
+    assert(context == &transport && !lock_depth && ownerLockHeld);
+    ownerLockHeld = 0;
 }
 static void CheckNotice(unsigned s)
 {
@@ -172,7 +173,7 @@ static void CheckNotice(unsigned s)
         if (i==4) n.client=ELISH_DDR_USB;
         if (i==5) testIrql=DISPATCH_LEVEL;
         assert(ElishCompleteApssDdr(&transport,&ledger,&n)!=STATUS_SUCCESS);
-        assert(!held && reads+writes==before && !ledger.gpu_confirmed && ledger.armed);
+        assert(!ownerLockHeld && reads+writes==before && !ledger.gpu_confirmed && ledger.armed);
         testIrql=PASSIVE_LEVEL;
     }
     assert(ElishCompleteApssDdr(&transport,&ledger,&ok)==STATUS_DEVICE_BUSY);
@@ -230,7 +231,7 @@ static void CheckNotice(unsigned s)
     assert(ElishCompleteApssDdr(&transport,&ledger,&ok)==STATUS_SUCCESS);
     assert(cleanupWrites==5 && unpins==returned+1);
     failAfter=0;
-    assert(ledger.gpu_confirmed==token && !ledger.armed && !held);
+    assert(ledger.gpu_confirmed==token && !ledger.armed && !ownerLockHeld);
     assert(ElishCompleteApssDdr(&transport,&ledger,&ok)==STATUS_INVALID_DEVICE_STATE);
     assert(clears==cleared+1 && triggers==sent && registers[1]==(1u<<(s^1)));
     assert(!EnterOwner(&transport));
@@ -362,6 +363,7 @@ static void CheckSlot(unsigned s)
     assert(ElishRetireApssWdk(&transport) == STATUS_SUCCESS);
     assert(test_io.claim(test_io.context, 14, &slot));
 }
+#include "native_power_test.h"
 int main(void)
 {
     CheckSlot(0);
@@ -369,6 +371,9 @@ int main(void)
     puts("PASS last DDR key reserved for GPU release on both slots including unchanged demand");
     puts("PASS captured grant lifetime, two retained notices, full queue, release and blocked retirement on both slots");
     assert(pins == unpins + 2 && barriers && !lock_depth);
+    NativeTest(0);
+    NativeTest(1);
+    puts("PASS native APSS PnP, shared SN11/CN0 and DDR, late ACK, peer floor and STOP on both slots");
     puts("PASS deferred completion on both slots, 64-bit token, wrong cookie/slot/DRV/client/IRQL, busy, partial, duplicate");
     puts("PASS DDR messages and addresses, 7 partial masks per slot, read failure after partial, unknown status, late full ACK");
     puts("PASS bounded polling: 14 partial ACK masks, exhausted budget, bad read, lost IRQ, no mixing samples, last-sample success");

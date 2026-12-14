@@ -67,6 +67,15 @@ static int ReadDdr(PVOID ctx,unsigned polls,uint64_t *key,uint64_t *peak)
     return s->read_ack(s->context,polls,key,peak);
 }
 
+static NTSTATUS DetachNative(ElishNativeInput *in)
+{
+    const ElishDdrLock lock=in->resources.ledger->lock;
+    if (lock.enter(lock.context)) return STATUS_DEVICE_BUSY;
+    BOOLEAN ok=in->drained(in) && InterlockedCompareExchange(&in->state,0,2)==2;
+    lock.leave(lock.context);
+    return ok ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+}
+
 static IO_WORKITEM_ROUTINE RetireProvider;
 _Use_decl_annotations_
 static VOID RetireProvider(PDEVICE_OBJECT device,PVOID context)
@@ -78,11 +87,18 @@ static VOID RetireProvider(PDEVICE_OBJECT device,PVOID context)
         return;
     }
     INTERFACE pin=p->client->lifetime;
+    NTSTATUS native=p->client->native ? DetachNative(p->client->native) : STATUS_SUCCESS;
+    if (native==STATUS_DEVICE_BUSY && p->cleanupRetries<8) {
+        ++p->cleanupRetries;
+        IoQueueWorkItem(p->cleanup,RetireProvider,DelayedWorkQueue,p);
+        return;
+    }
     IoFreeWorkItem(p->cleanup);
     /* Only a broken upper lifetime contract can strand a claim after
        the last reference. Never recycle backing memory in that case. */
-    if (p->ledger.gpu_owner || p->ledger.config_owner || p->ledger.armed ||
-        p->ledger.transaction.token || p->ledger.clients[0].peak || p->configOn) {
+    if (p->client->native ? native!=STATUS_SUCCESS :
+        (p->ledger.gpu_owner || p->ledger.config_owner || p->ledger.armed ||
+        p->ledger.transaction.token || p->ledger.clients[0].peak || p->configOn)) {
         DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
                    "ELISH_PROVIDER undrained final release, retaining resources\n");
         return;
@@ -136,6 +152,29 @@ static NTSTATUS QueryInput(ElishBoardProvider *p,const IO_STACK_LOCATION *s)
     return STATUS_SUCCESS;
 }
 
+/* The native path shares the one hardware ledger with the platform.
+   The service path maintains a local receipt cache. Never mix them. */
+static NTSTATUS StartNativeLocked(const ElishBoardClient *c,BOOLEAN first)
+{
+    ElishNativeInput *in=c->native;
+    const ElishBoardResources *r=&in->resources;
+    ElishDdrOwner *l=r->ledger;
+    if (!in->drained || r->grant!=c->grant || r->binding!=c->binding || r->owner!=c->pt ||
+        !r->apss || !r->votes || r->service || !l || !l->enabled ||
+        l->count!=ELISH_DDR_MAX || l->service.submit || !l->gpu_admit ||
+        l->io.context!=r->apss || !l->io.claim ||
+        l->lock.enter!=c->grant->lock.enter || l->lock.leave!=c->grant->lock.leave ||
+        l->lock.context!=c->grant->lock.context) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    if (l->armed || l->transaction.token || l->config_owner || (first && l->gpu_owner))
+        return STATUS_DEVICE_BUSY;
+    for (size_t i=0;i<l->count;++i)
+        if (l->clients[i].id==ELISH_DDR_GPU && (l->clients[i].average || l->clients[i].peak))
+            return STATUS_DEVICE_BUSY;
+    LONG expected=first ? 0 : 2;
+    return InterlockedCompareExchange(&in->state,1,expected)==expected ?
+        STATUS_SUCCESS : STATUS_DEVICE_BUSY;
+}
+
 /* First publication is transactional. No allocation, callback or passive
    lock acquisition runs under the query gate. */
 static NTSTATUS StartProvider(ElishBoardProvider *p,const IO_STACK_LOCATION *s,const ElishBoardClient *c)
@@ -157,13 +196,15 @@ static NTSTATUS StartProvider(ElishBoardProvider *p,const IO_STACK_LOCATION *s,c
         c->grant->api || c->grant->stream || c->grant->domain ||
         c->grant->apss.owner || c->grant->apss.pin || c->grant->apss.unpin ||
         c->grant->apss.active_slot || c->grant->clients || c->grant->count || c->grant->applied ||
-        !c->ddr.context || c->ddr.context!=c->config.context ||
-        !c->ddr.submit || !c->ddr.read_ack || !c->config.submit || !c->config.read_ack)
+        (c->native ? (c->ddr.context || c->config.context || c->ddr.submit || c->ddr.read_ack ||
+             c->config.submit || c->config.read_ack || c->ddr.lock.enter || c->ddr.lock.leave || c->ddr.lock.context) :
+            (!c->ddr.context || c->ddr.context!=c->config.context ||
+             !c->ddr.submit || !c->ddr.read_ack || !c->config.submit || !c->config.read_ack)))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
 
     const ElishDdrLock lock=c->grant->lock;
-    if (!lock.enter || !lock.leave || lock.enter!=c->ddr.lock.enter ||
-        lock.leave!=c->ddr.lock.leave || lock.context!=c->ddr.lock.context)
+    if (!lock.enter || !lock.leave || (!c->native && (lock.enter!=c->ddr.lock.enter ||
+        lock.leave!=c->ddr.lock.leave || lock.context!=c->ddr.lock.context)))
         return STATUS_DEVICE_CONFIGURATION_ERROR;
     NTSTATUS status=c->validate(c->lifetime.Context,p->gpu,s);
     if (status!=STATUS_SUCCESS) return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
@@ -179,7 +220,8 @@ static NTSTATUS StartProvider(ElishBoardProvider *p,const IO_STACK_LOCATION *s,c
         uint64_t key=0,issued=0,peak=UINT64_MAX;
         unsigned mask=~0u;
         ElishDdrService ddr={p,SubmitDdr,ReadDdr,lock};
-        if (!ReadConfig(p,1,&key,&mask) && !mask && key>=p->configKey && key<UINT64_MAX-1 &&
+        if (c->native) status=StartNativeLocked(c,first);
+        else if (!ReadConfig(p,1,&key,&mask) && !mask && key>=p->configKey && key<UINT64_MAX-1 &&
             !p->configOn && !p->ledger.config_owner && !p->ledger.armed && !p->ledger.transaction.token) {
             if (first) {
                 if (!elish_ddr_service_init(&p->ledger,&ddr,&lock)) status=STATUS_SUCCESS;
@@ -205,7 +247,8 @@ static NTSTATUS StartProvider(ElishBoardProvider *p,const IO_STACK_LOCATION *s,c
         ObReferenceObject(p->gpu);
         ObReferenceObject(p->mmu);
         p->config=(ElishConfigService){p,SubmitConfig,ReadConfig};
-        p->resources=(ElishBoardResources){c->grant,c->binding,c->pt,&p->ledger,NULL,NULL,&p->config};
+        p->resources=c->native ? c->native->resources :
+            (ElishBoardResources){c->grant,c->binding,c->pt,&p->ledger,NULL,NULL,&p->config};
         ProviderRef(p); /* publication pin survives STOP */
     }
     KIRQL irql;
@@ -229,6 +272,8 @@ NTSTATUS ElishProviderPnp(ElishBoardProvider *p,const IO_STACK_LOCATION *s,const
         KIRQL irql;
         KeAcquireSpinLock(&p->gate,&irql);
         p->online=FALSE;
+        if (!p->removed && p->client && p->client->native)
+            InterlockedExchange(&p->client->native->state,2);
         if (s->MinorFunction!=IRP_MN_STOP_DEVICE && !p->removed) {
             p->removed=TRUE;
             drop=p->client!=NULL;

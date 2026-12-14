@@ -105,7 +105,7 @@ $units = if ($RenderOnly) {
 }
 $compileUnits = @($units)
 if ($RenderOnly) {
-    $lower = @('a650_runtime_publisher','elish_apss_wdk','elish_platform_owner','elish_board_source','elish_mmu1_board','elish_gmu_pt','elish_board_provider')
+    $lower = @('a650_runtime_publisher','elish_apss_wdk','elish_platform_owner','elish_board_source','elish_mmu1_board','elish_gmu_pt','elish_board_provider','elish_native_power')
     $compileUnits += $lower
     $compileUnits += @('elish_gpu0','elish_gpu0_filter')
     $lower += @('elish_gmu_wdk_map','a650_gmu_domain','ddr_owner','rpmh_boot','a650_smmu')
@@ -181,7 +181,7 @@ if ($RenderOnly) {
                         'ElishCaptureApssLocked','ElishReleaseApssNotice') {
         if (!($providerSymbols -match "\sT $entry$")) { throw "Missing provider symbol $entry" }
     }
-    foreach ($entry in 'ElishProviderInit','ElishProviderPnp','ElishInitBoardSourceLocked','ElishInitServiceBoardLocked','ElishAnswerBoardGrant','ElishRetireBoardSourceLocked','elish_rpmh_cfg_start','elish_rpmh_cfg_poll','ElishInitConfigApss','ElishDropConfigApss') {
+    foreach ($entry in 'ElishProviderInit','ElishProviderPnp','ElishNativePnp','ElishNativeOpenLocked','ElishNativePeersLocked','ElishNativeCloseLocked','ElishInitBoardSourceLocked','ElishInitServiceBoardLocked','ElishAnswerBoardGrant','ElishRetireBoardSourceLocked','elish_rpmh_cfg_start','elish_rpmh_cfg_poll','ElishInitConfigApss','ElishDropConfigApss') {
         if (!($providerSymbols -match "\sT $entry$")) { throw "Missing board provider symbol $entry" }
     }
     "PASS: ARM64 board grant publisher and SN11/CN0 transport in platform library"

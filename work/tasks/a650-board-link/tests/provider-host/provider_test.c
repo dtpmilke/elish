@@ -124,7 +124,7 @@ int main(void) {
     ElishMmu1Binding b={&mmu,&client,&client,TRUE};
     ElishPtOwner pt={&client,&client,&client,&client,&client,&client,&client};
     ElishBoardClient c={{sizeof(INTERFACE),1,&client,pin,drop},validate,&g,&b,&pt,
-        {&client,sendddr,readddr,lock},{&client,sendcfg,readcfg},FALSE};
+        {&client,sendddr,readddr,lock},{&client,sendcfg,readcfg},FALSE,NULL};
     ElishProviderInit(&board,&dev,&gpu);
     ElishBoardInput r={0},other={0};
     GUID direct=1;

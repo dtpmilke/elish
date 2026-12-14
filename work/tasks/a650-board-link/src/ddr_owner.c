@@ -160,6 +160,7 @@ int elish_ddr_release_gpu_locked(ElishDdrOwner *s, const void *owner)
 int elish_ddr_gpu_locked(ElishDdrOwner *s, const void *owner, uint64_t key, uint64_t peak)
 {
     if (!s || !owner || s->gpu_owner != owner) return ELISH_RPMH_BUSY;
+    if (peak && s->gpu_admit && !s->gpu_admit(s->admission)) return ELISH_RPMH_BUSY;
     /* A nonzero vote must always leave a larger key for the final release. */
     if (peak && key == UINT64_MAX) return ELISH_RPMH_INVALID;
     if (s->service.submit) return service_vote(s, key, peak);

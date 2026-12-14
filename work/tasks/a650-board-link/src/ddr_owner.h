@@ -52,6 +52,9 @@ typedef struct {
     /* A board config transaction pins the GPU bridge from submission
        through the final off ACK, including a delayed acknowledgement. */
     const void *config_owner;
+    /* Optional board gate for new demand. Zero votes always drain. */
+    int (*gpu_admit)(void *);
+    void *admission;
 } ElishDdrOwner;
 /* Bridge from a fresh GPU client to the single existing APSS ledger.
    Open under its lock before publication. Close under that lock after

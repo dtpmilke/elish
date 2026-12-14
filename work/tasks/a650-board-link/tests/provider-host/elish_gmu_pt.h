@@ -26,6 +26,12 @@ enum { FALSE=0,TRUE=1,PASSIVE_LEVEL=0,DelayedWorkQueue=1,
 #define KeInitializeSpinLock(x) assert(!pthread_mutex_init(x,NULL))
 #define KeAcquireSpinLock(x,y) do { *(y)=0; assert(!pthread_mutex_lock(x)); } while(0)
 #define KeReleaseSpinLock(x,y) do { (void)(y); assert(!pthread_mutex_unlock(x)); } while(0)
+#define InterlockedExchange(p,x) atomic_exchange(p,x)
+static inline int nativeCompare(volatile LONG *p,int next,int prior) {
+    atomic_compare_exchange_strong(p,&prior,next);
+    return prior;
+}
+#define InterlockedCompareExchange(p,x,y) nativeCompare(p,x,y)
 #define InterlockedIncrement(x) atomic_fetch_add(x,1)
 #define InterlockedDecrement(x) (atomic_fetch_sub(x,1)-1)
 #define ObReferenceObject(x) atomic_fetch_add(x,1)
