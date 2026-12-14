@@ -1,4 +1,5 @@
 #include "a650_engine.h"
+#include "a650_hfi_five.h"
 
 #include <intrin.h>
 #include <string.h>
@@ -173,6 +174,15 @@ static A650EngineStartResult start_hfi_v2(const A650HardwarePort *port)
     if (plan.profile == A650_HFI_PLATFORM_PREPARED) {
         const uint32_t start = (plan.first_sequence << 20) | (1u << 8) | A650_HFI_START_ID;
         return exchange_hfi(port, &start, 1);
+    }
+    if (plan.profile == A650_HFI_HOST_DDR_FIVE) {
+        A650FivePackets packets;
+        if (!a650_build_five(&plan, &packets)) return A650_START_HFI_PROTOCOL;
+        for (unsigned i=0; i<5; ++i) {
+            A650EngineStartResult rc=exchange_hfi(port, packets.data[i], packets.words[i]);
+            if (rc!=A650_START_OK) return rc;
+        }
+        return A650_START_OK;
     }
     if (plan.profile != A650_HFI_FWT4B)
         return A650_START_HFI_PROTOCOL;

@@ -259,6 +259,14 @@ static int NativePrepareHfi(void *context, A650HfiPlan *plan)
     if (!plan || p->late_stage != A650_ENGINE_HFI || p->board.draining ||
         p->late.prepare_hfi(p, plan) || plan->elish_routes_confirmed != 1)
         return -1;
+    if (plan->profile==A650_HFI_HOST_DDR_FIVE) {
+        if (!p->bin1_valid || p->board.gpu.binding.peak_bps<1171875000u ||
+            !ElishGmuPowerReady(&p->board.power)) return -1;
+        for (unsigned i=0;i<6;++i) if (plan->packet[i] || plan->words[i]) return -1;
+        plan->packet[0]=p->performance;
+        plan->words[0]=RTL_NUMBER_OF(p->performance);
+        return 0;
+    }
     if (plan->profile==A650_HFI_HOST_DDR_BIN1 &&
         (!p->bin1_valid || p->board.gpu.binding.peak_bps<1171875000u ||
          !ElishBin1Commands(plan,p->performance,p->hfi_control))) return -1;

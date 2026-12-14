@@ -13,7 +13,7 @@ for mode in normal sanitized; do
         extra=(-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -no-pie)
     fi
     echo "$mode"
-    for t in test_a6xx_hw test_pnp; do
+    for t in test_a6xx_hw test_pnp test_hfi_five; do
         gcc "${flags[@]}" "${extra[@]}" "tests/$t.c" src/a6xx_hw.c src/a6xx_pnp.c -o "$out/$t"
         "$out/$t"
     done

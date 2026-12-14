@@ -1,7 +1,7 @@
 name: Elish provider ARM64
 on:
   push:
-    branches: [feat/elish-board-provider, feat/elish-provider-ci]
+    branches: [feat/elish-board-provider, feat/elish-provider-ci, feat/elish-hfi-five]
     paths:
       - '.github/workflows/elish-provider.yml'
       - 'work/tasks/a650-board-link/src/**'
@@ -46,6 +46,7 @@ jobs:
         shell: cmd
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=arm64 -host_arch=x64 || exit /b 1
+          cl.exe /nologo /std:c11 /kernel /W4 /WX /c work\tasks\a650-board-link\src\a650_engine.c /Fo:a650_engine.obj || exit /b 1
           powershell -NoProfile -File work\tasks\a650-board-link\tests\check-provider.ps1 -Kit "%RUNNER_TEMP%\kit"
       - name: Test APSS, MMU1 and page tables on Windows x64
         shell: cmd

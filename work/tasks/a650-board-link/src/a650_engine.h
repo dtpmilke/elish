@@ -73,13 +73,16 @@ typedef enum A650HfiProfile {
     A650_HFI_HOST_DDR,
     /* Explicit provider attestation of bin 1 and matching GMU firmware.
        All six packet slots must be empty. Native code owns the entire plan. */
-    A650_HFI_HOST_DDR_BIN1
+    A650_HFI_HOST_DDR_BIN1,
+    /* Explicit bin 1 + five-command firmware attestation. Native input
+       has empty slots. The board supplies the verified bin 1 template. */
+    A650_HFI_HOST_DDR_FIVE
 } A650HfiProfile;
 
 typedef struct A650HfiPlan {
     A650HfiProfile profile;
     uint32_t first_sequence;
-    /* FWT4B only. Provider owns immutable, unpadded packets until HFI stop. */
+    /* FWT4B packets or FIVE template in slot 0. Borrowed until HFI stop. */
     const uint32_t *packet[6];
     size_t words[6];
     /* Native v5. The owner must explicitly select the endpoint

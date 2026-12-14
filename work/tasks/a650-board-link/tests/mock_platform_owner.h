@@ -150,6 +150,7 @@ static VOID PlatformUnpin(PVOID owner, PVOID cookie)
 }
 /* RAM-only firmware/secure provider. No physical ACK or authentication. */
 static unsigned sim_fail, sim_stops, sim_packets, sim_ack, sim_first = 0xff8;
+static unsigned sim_five, reject_five;
 static uint32_t sim_tx[6][160];
 
 static int HostDdrMatches(const uint32_t *p,uint32_t seq)
@@ -317,6 +318,12 @@ static int SimPrepare(void *context, A650HfiPlan *plan)
     plan->elish_routes_confirmed = sim_fail != 6;
     plan->elish_wait_mask = 1;
     plan->elish_endpoint = sim_fail == 4 ? ELISH_QNS_CNOC : ELISH_GPUSS_CFG;
+    if (sim_five) {
+        plan->profile=A650_HFI_HOST_DDR_FIVE;
+        plan->elish_endpoint=ELISH_QNS_CNOC;
+        plan->first_sequence=sim_first=1;
+        return 0;
+    }
     if (sim_fail==4 || sim_fail==11) {
         plan->profile=A650_HFI_HOST_DDR_BIN1;
         plan->elish_endpoint=ELISH_QNS_CNOC;
@@ -421,18 +428,27 @@ static void SimDelay(void *context, uint32_t us)
         stage_parent[0x1e070/4] = stage_parent[0x14fe0/4] <= 0x20010004u ? 0xbabefaceu : 0x100u;
     } else if (p->late_stage == A650_ENGINE_HFI) {
         if (p->gx_oob && p->oob_state==ElishOobRequested) {
-            if (sim_ack!=6 || !servicePeak || remoteMask!=3 || live_iovas!=6) hw.bad_order=TRUE;
+            if (sim_ack!=(sim_five?5u:6u) || !servicePeak || remoteMask!=3 || live_iovas!=6) hw.bad_order=TRUE;
             SimOobDelay(p,us);
             return;
         }
         stage_parent[0x1e600/4] = 1;
-        if (gmu_hfi[17] != gmu_hfi[16] && sim_ack < 6) {
+        if (gmu_hfi[17] != gmu_hfi[16] && sim_ack < (sim_five?5u:6u)) {
             const ULONG *cmd = &gmu_hfi[44+gmu_hfi[16]];
             const unsigned ids[]={3,4,14,30,10,30};
-            unsigned expected=(((sim_first+sim_ack)&0xfffu)<<20)|(sizes[sim_ack]<<8)|ids[sim_ack];
+            const unsigned fiveIds[]={4,3,14,10,30},fiveSizes[]={59,160,2,1,4};
+            unsigned length=sim_five?fiveSizes[sim_ack]:sizes[sim_ack];
+            unsigned expected=(((sim_first+sim_ack)&0xfffu)<<20)|(length<<8)|
+                              (sim_five?fiveIds[sim_ack]:ids[sim_ack]);
             if (cmd[0]!=expected || stage_parent[0x1e650/4]!=1 ||
-                gmu_hfi[17]-gmu_hfi[16] != ((sizes[sim_ack]+3u)&~3u)) hw.bad_order=TRUE;
-            if (!sim_ack) {
+                gmu_hfi[17]-gmu_hfi[16] != ((length+3u)&~3u)) hw.bad_order=TRUE;
+            if (sim_five) {
+                if (!servicePeak || remoteMask!=3 || live_iovas!=6 ||
+                    (!sim_ack && (cmd[1]!=6 || cmd[2]!=2 || cmd[20]!=525000 || cmd[21] || cmd[54]!=200000)) ||
+                    (sim_ack==1 && !HostDdrMatches((const uint32_t *)cmd,2)) ||
+                    (sim_ack==2 && cmd[1]) || (sim_ack==3 && cmd[1]!=0xfafafafau) ||
+                    (sim_ack==4 && (cmd[1]!=1 || cmd[2]!=1 || cmd[3]))) hw.bad_order=TRUE;
+            } else if (!sim_ack) {
                 if (sim_fail==4 || sim_fail==3) {
                     if (!HostDdrMatches((const uint32_t *)cmd,sim_first) || !active_ledger->gpu_owner)
                         hw.bad_order=TRUE;
@@ -449,7 +465,7 @@ static void SimDelay(void *context, uint32_t us)
             ULONG *ack=&gmu_hfi[1068+gmu_hfi[29]];
             ack[0]=0x10300u | (cmd[0]&0xffu);
             ack[1]=cmd[0];
-            ack[2]=0;
+            ack[2]=(sim_five && reject_five==sim_ack+1u) ? 1u : 0u;
             gmu_hfi[29]+=4;
             ++sim_ack;
         }
@@ -463,7 +479,8 @@ static int SimStart(void *context, A650EngineStage stage, const A6xxProfile *pro
 {
     ElishBoardPort *p = context;
     (void)profile; (void)plan;
-    if (gmu_hfi[28] != 24 || sim_ack!=6 || !p->attempted || live_iovas != 6) hw.bad_order = TRUE;
+    if (gmu_hfi[28] != (sim_five?20u:24u) || sim_ack!=(sim_five?5u:6u) ||
+        !p->attempted || live_iovas != 6) hw.bad_order = TRUE;
     if (p->gx_oob && p->oob_state!=ElishOobHeld) hw.bad_order=TRUE;
     if (stage == A650_ENGINE_ZAP_AUTHENTICATED && sim_fail == 1) return -1;
     if (stage == A650_ENGINE_SQE) {
@@ -1391,6 +1408,23 @@ static int TestPlatformOwner(const A650HardwarePort *late, DXGKRNL_INTERFACE *dx
     CHECK(!halStage && unmaps==beforeDetach+6 && !votes.active && !servicePeak && !halWrong);
     puts("PASS: ACPI GMU attach under reset -> six maps -> OOB -> detach retry with DDR held, no duplicate unmap");
     puts("PASS: WDDM GX timeout before CP, GPU_CLEAR and full rollback, clean restart");
+    sim_five=1;
+    for (reject_five=1;reject_five<=5;++reject_five) {
+        oobPolls=sim_packets=sim_ack=0;
+        RtlZeroMemory(stage_parent,sizeof(stage_parent));
+        RtlZeroMemory(stage_gpu,sizeof(stage_gpu));
+        CHECK(!NT_SUCCESS(callbacks.DxgkDdiStartDevice(device,&start,&ddi,&sources,&children)));
+        CHECK(sim_ack==reject_five && !sim_packets && !oobPolls && !hw.bad_order);
+        CHECK(callbacks.DxgkDdiStopDevice(device)==STATUS_SUCCESS);
+        CHECK(!servicePeak && !remoteMask && !live_iovas && !live_mdls && !votes.active && !dma_step);
+    }
+    reject_five=0;
+    CHECK(callbacks.DxgkDdiStartDevice(device,&start,&ddi,&sources,&children)==STATUS_SUCCESS);
+    CHECK(sim_ack==5 && sim_packets==2 && oobPolls==3 && !hw.bad_order);
+    CHECK(callbacks.DxgkDdiStopDevice(device)==STATUS_SUCCESS);
+    CHECK(!servicePeak && !remoteMask && !live_iovas && !live_mdls && !votes.active && !dma_step);
+    sim_five=0;
+    puts("PASS: five HFI commands, each NACK drains before GX, restart -> OOB -> SQE -> CP");
     CHECK(callbacks.DxgkDdiRemoveDevice(device)==STATUS_SUCCESS);
     serviceMode=3;
     CHECK(ElishGpu0Drain(&remoteGpu)==STATUS_DEVICE_BUSY && serviceBoard.refs==1);
