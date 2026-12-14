@@ -1,0 +1,24 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\elishnt\\elishnt_system.cmd" "b/C:\\elish-pc\\work\\dev\\elishnt-r7\\elishnt_system.cmd"
+index b742c31..1200de5 100644
+--- "a/C:\\elish-pc\\work\\dev\\elishnt\\elishnt_system.cmd"
++++ "b/C:\\elish-pc\\work\\dev\\elishnt-r7\\elishnt_system.cmd"
+@@ -6,7 +6,7 @@ set "SYS={4D36E97D-E325-11CE-BFC1-08002BE10318}"
+ set "CLS=HKLM\SYSTEM\CurrentControlSet\Control\Class\%SYS%"
+ set "ENUM=HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\ELISHNT\0000"
+ set "DONE=%SystemRoot%\Temp\elishnt_system.done"
+-set "DESC=elish PPM/deep-sleep observer (read-only, no kd)"
++set "DESC=elish PPM/deep-sleep/qcpep observer (read-only, no kd)"
+ 
+ set "DRV="
+ for /f "tokens=2,*" %%a in ('reg query "%ENUM%" /v Driver 2^>nul ^| find "Driver"') do set "DRV=%%b"
+@@ -30,8 +30,8 @@ set "DRV=%SYS%\%IDX%"
+ for /f "tokens=2 delims=\" %%a in ("%DRV%") do set "IDX=%%a"
+ reg add "%CLS%\%IDX%" /v DriverDesc /t REG_SZ /d "%DESC%" /f >nul
+ reg add "%CLS%\%IDX%" /v ProviderName /t REG_SZ /d "elish" /f >nul
+-reg add "%CLS%\%IDX%" /v DriverVersion /t REG_SZ /d "1.0.0.0" /f >nul
+-reg add "%CLS%\%IDX%" /v DriverDate /t REG_SZ /d "11-06-2026" /f >nul
++reg add "%CLS%\%IDX%" /v DriverVersion /t REG_SZ /d "7.0.0.0" /f >nul
++reg add "%CLS%\%IDX%" /v DriverDate /t REG_SZ /d "11-07-2026" /f >nul
+ reg add "%CLS%\%IDX%" /v InfPath /t REG_SZ /d "elishnt.inf" /f >nul
+ reg add "%CLS%\%IDX%" /v InfSection /t REG_SZ /d "elishnt" /f >nul
+ reg add "%CLS%\%IDX%" /v MatchingDeviceId /t REG_SZ /d "ROOT\ELISHNT" /f >nul

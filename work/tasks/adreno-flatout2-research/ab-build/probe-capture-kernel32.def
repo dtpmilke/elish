@@ -1,0 +1,13 @@
+LIBRARY kernel32.dll
+EXPORTS
+ExitProcess@4
+GetCurrentProcessId@0
+GetCurrentThreadId@0
+GetModuleFileNameW@12
+GetModuleHandleW@4
+GetStdHandle@4
+GetTickCount@0
+Sleep@4
+WideCharToMultiByte@32
+WriteFile@20
+lstrlenA@4

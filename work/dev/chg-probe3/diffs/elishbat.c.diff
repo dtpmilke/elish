@@ -1,0 +1,83 @@
+--- /mnt/c/elish-pc/work/dev/chg-probe2/src/elishbat.c	2026-11-05 19:32:36.402752000 +0400
++++ /mnt/c/elish-pc/work/dev/chg-probe3/src/elishbat.c	2026-11-05 20:50:13.015089500 +0400
+@@ -110,8 +110,7 @@
+     InitializeObjectAttributes(&Oa, &gReg, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
+     if (!NT_SUCCESS(ZwOpenKey(&H, KEY_SET_VALUE, &Oa))) return;
+     ZwSetValueKey(H, &N, 0, Type, Data, Size);
+-    ZwFlushKey(H);
+-    ZwClose(H);
++    ZwClose(H);   /* без ZwFlushKey: флаш не нужен, а его HvWriteLogFile зависал */
+ }
+ 
+ static DRIVER_ADD_DEVICE AddDevice;
+@@ -376,34 +375,53 @@
+         0x1506, 0x150B, 0x1651, 0x1653
+     };
+     WCHAR N[12];
+-    ULONG i, Apid, V, St;
+-    if (!E->SpCore || !E->SpObs) return;
+-    ExAcquireFastMutex(&E->Lock);
+-    for (i = 0; i < sizeof(Reg) / sizeof(Reg[0]); i++) {
+-        Apid = FindApid(E, 0x200 + (Reg[i] >> 8));
+-        V = 0xFFFF;
+-        if (Apid != 0xFFFFFFFF) {
+-            St = 0;
+-            if (!SpmiReadSt(E, Apid, Reg[i], &V, &St)) V &= 0xFF;
+-            else V = 0xFFFF0000 | (St & 0xFFFF);
++    UNICODE_STRING U;
++    OBJECT_ATTRIBUTES Oa;
++    LARGE_INTEGER T;
++    HANDLE H;
++    ULONG Val[sizeof(Reg) / sizeof(Reg[0])];
++    ULONG i, Apid, V, St, n = sizeof(Reg) / sizeof(Reg[0]);
++    if (!E->SpCore || !E->SpObs) n = 0;   /* SPMI не смаплен — пишем только N+T */
++    /* 1. чтение SPMI под замком — быстро, без реестра */
++    if (n) {
++        ExAcquireFastMutex(&E->Lock);
++        for (i = 0; i < n; i++) {
++            Apid = FindApid(E, 0x200 + (Reg[i] >> 8));
++            V = 0xFFFF;
++            if (Apid != 0xFFFFFFFF) {
++                St = 0;
++                if (!SpmiReadSt(E, Apid, Reg[i], &V, &St)) V &= 0xFF;
++                else V = 0xFFFF0000 | (St & 0xFFFF);
++            }
++            Val[i] = V;
+         }
++        ExReleaseFastMutex(&E->Lock);
++    }
++    /* 2. запись в реестр БЕЗ замка и без ZwFlushKey: один сеанс на проход (27 значений + N + T) */
++    E->ChgDumpN++;
++    KeQuerySystemTime(&T);
++    if (!gReg.Buffer) return;
++    InitializeObjectAttributes(&Oa, &gReg, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
++    if (!NT_SUCCESS(ZwOpenKey(&H, KEY_SET_VALUE, &Oa))) return;
++    for (i = 0; i < n; i++) {
+         ChgName(N, Reg[i]);
+-        RegSetVal(N, REG_DWORD, &V, sizeof(V));
++        RtlInitUnicodeString(&U, N);
++        ZwSetValueKey(H, &U, 0, REG_DWORD, &Val[i], sizeof(Val[i]));
+     }
+-    ExReleaseFastMutex(&E->Lock);
++    RtlInitUnicodeString(&U, L"ChgDumpN");
++    ZwSetValueKey(H, &U, 0, REG_DWORD, &E->ChgDumpN, sizeof(E->ChgDumpN));
++    RtlInitUnicodeString(&U, L"ChgDumpT");
++    ZwSetValueKey(H, &U, 0, REG_QWORD, &T, sizeof(T));
++    ZwClose(H);
+ }
+ static VOID ChgDumpPoll(PEXT E)
+ {
+-    LARGE_INTEGER Now, T;
++    LARGE_INTEGER Now;
+     if (!E->ChgDump || E->ChgDumpN >= CHG_DUMP_MAX) return;
+     Now.QuadPart = (LONGLONG)KeQueryInterruptTime();
+     if (E->ChgDumpLast.QuadPart && Now.QuadPart - E->ChgDumpLast.QuadPart < (LONGLONG)CHG_DUMP_GAP * 10000000LL) return;
+     ChgDumpPass(E);
+     E->ChgDumpLast = Now;
+-    E->ChgDumpN++;
+-    RegSetVal(L"ChgDumpN", REG_DWORD, &E->ChgDumpN, sizeof(E->ChgDumpN));
+-    KeQuerySystemTime(&T);
+-    RegSetVal(L"ChgDumpT", REG_QWORD, &T, sizeof(T));
+     if (E->ChgDumpN >= CHG_DUMP_MAX) { E->ChgDump = 0; RegSetVal(L"ChgDump", REG_DWORD, &E->ChgDump, sizeof(E->ChgDump)); }
+ }
+ 

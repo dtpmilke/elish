@@ -1,0 +1,320 @@
+#include "a650_engine.h"
+
+#include <intrin.h>
+#include <string.h>
+
+#define A650_RB_CNTL_32K_NO_SHADOW (12u | (2u << 8) | (1u << 27))
+#define A650_IRQ_MASK (A650_IRQ_CACHE_FLUSH_TS | A650_IRQ_CP_ERROR)
+#define A650_CP_EVENT_WRITE 0x46u
+#define A650_CP_ME_INIT 0x48u
+#define A650_CP_SET_SECURE_MODE 0x66u
+#define A650_RBBM_AHB_BUSY 1u
+#define A650_RBBM_HANG_DETECT (1u << 23)
+#define A650_EVENT_CACHE_FLUSH_TS (UINT32_C(0x80000000) | 4u)
+#define A650_SQE_TIMEOUT_MS 100u
+#define A650_CP_TIMEOUT_US 100000u
+#define A650_GMU_POLL_US 100u
+#define A650_GMU_TIMEOUT_US 10000u
+#define A650_HFI_START_ID 10u
+#define A650_HFI_ACK_ID 126u
+#define A650_HFI_ACK_TYPE 1u
+#define A650_HFI_ERROR_ID 100u
+#define A650_HFI_RESPONSE_WORDS 19u
+#define A650_HW_RING_BYTES ((uint64_t)A650_HW_RING_WORDS * sizeof(uint32_t))
+
+static uint32_t atomic_read(volatile long *value)
+{
+    return (uint32_t)_InterlockedCompareExchange(value, 0, 0);
+}
+
+static int range_disjoint(uint64_t a, uint64_t a_bytes, uint64_t b, uint64_t b_bytes)
+{
+    return a <= b ? b - a >= a_bytes : a - b >= b_bytes;
+}
+
+static int valid_port(const A650HardwarePort *port)
+{
+    return port->ring_cpu && port->ring_va && port->fence_va &&
+           !(port->ring_va & (A650_PAGE_BYTES - 1u)) && !(port->fence_va & 3u) &&
+           port->ring_va <= UINT64_MAX - A650_HW_RING_BYTES && port->fence_va <= UINT64_MAX - 4u &&
+           range_disjoint(port->ring_va, A650_HW_RING_BYTES, port->fence_va, 4) &&
+           range_disjoint(port->ring_va, A650_HW_RING_BYTES, A650_APERTURE_BASE, A650_APERTURE_SIZE) &&
+           range_disjoint(port->fence_va, 4, A650_APERTURE_BASE, A650_APERTURE_SIZE) &&
+           port->start && port->wait_sqe_ready && port->read_gmu && port->delay_us &&
+           port->prepare_hfi && port->send_hfi && port->receive_hfi &&
+           port->stop && port->map && port->unmap &&
+           port->read_reg && port->write_reg && port->clear_fence && port->read_fence && port->publish_ring;
+}
+
+static int wait_gmu_status(const A650HardwarePort *port, A650GmuRegister reg,
+                           uint32_t mask, uint32_t expected)
+{
+    for (uint32_t elapsed = 0;; elapsed += A650_GMU_POLL_US) {
+        const uint32_t value = port->read_gmu(port->context, reg);
+        if (value != UINT32_MAX && (value & mask) == expected)
+            return 0;
+        if (elapsed == A650_GMU_TIMEOUT_US)
+            return -1;
+        port->delay_us(port->context, A650_GMU_POLL_US);
+    }
+}
+
+static int wait_cm3(const A650HardwarePort *port)
+{
+    const uint32_t version = port->read_gmu(port->context, A650_GMU_DTCM_FW_VERSION);
+    if (version == UINT32_MAX)
+        return -1;
+    if (version <= UINT32_C(0x20010004))
+        return wait_gmu_status(port, A650_GMU_CM3_FW_INIT_RESULT, UINT32_MAX, UINT32_C(0xbabeface));
+    return wait_gmu_status(port, A650_GMU_CM3_FW_INIT_RESULT, 0x1ffu, 0x100u);
+}
+
+static A650EngineStartResult start_hfi_v2(const A650HardwarePort *port)
+{
+    uint32_t sequence;
+    if (wait_gmu_status(port, A650_GMU_HFI_CTRL_STATUS, 1, 1))
+        return A650_START_HFI_QUEUE_TIMEOUT;
+    if (port->prepare_hfi(port->context, &sequence) || sequence > 0xfffu)
+        return A650_START_HFI_PROTOCOL;
+
+    const uint32_t command = (sequence << 20) | (1u << 8) | A650_HFI_START_ID;
+    if (port->send_hfi(port->context, command))
+        return A650_START_HFI_PROTOCOL;
+
+    for (uint32_t elapsed = 0;; elapsed += A650_GMU_POLL_US) {
+        uint32_t response[A650_HFI_RESPONSE_WORDS];
+        size_t count = 0;
+        if (port->receive_hfi(port->context, response, A650_HFI_RESPONSE_WORDS, &count))
+            return A650_START_HFI_PROTOCOL;
+        if (count) {
+            if (count > A650_HFI_RESPONSE_WORDS || ((response[0] >> 8) & 0xffu) != count)
+                return A650_START_HFI_PROTOCOL;
+            const uint32_t id = response[0] & 0xffu;
+            if (id == A650_HFI_ERROR_ID)
+                return A650_START_HFI_PROTOCOL;
+            if (id == A650_HFI_ACK_ID) {
+                if (count < 3 || ((response[0] >> 16) & 0xfu) != A650_HFI_ACK_TYPE)
+                    return A650_START_HFI_PROTOCOL;
+                if (response[1] == command)
+                    return response[2] == 0 ? A650_START_OK : A650_START_HFI_PROTOCOL;
+            }
+        }
+        if (elapsed == A650_GMU_TIMEOUT_US)
+            return A650_START_HFI_ACK_TIMEOUT;
+        port->delay_us(port->context, A650_GMU_POLL_US);
+    }
+}
+
+static int submit_startup_packet(A650Engine *engine, unsigned opcode, const uint32_t *payload, unsigned count)
+{
+    const A650HardwarePort *port = &engine->port;
+    uint32_t write = engine->write_index;
+    port->ring_cpu[write] = a650_type7_header(opcode, count);
+    for (unsigned i = 0; i < count; ++i) {
+        write = (write + 1u) % A650_HW_RING_WORDS;
+        port->ring_cpu[write] = payload[i];
+    }
+    write = (write + 1u) % A650_HW_RING_WORDS;
+    if (port->publish_ring(port->context))
+        return -1;
+    port->write_reg(port->context, A650_CP_RB_WPTR, write);
+
+    for (uint32_t elapsed = 0;; elapsed += A650_GMU_POLL_US) {
+        const uint32_t irq = port->read_reg(port->context, A650_RBBM_INT_STATUS);
+        if (irq & (A650_IRQ_CP_ERROR | A650_RBBM_HANG_DETECT))
+            return -1;
+        if (port->read_reg(port->context, A650_CP_RB_RPTR) == write &&
+            !(port->read_reg(port->context, A650_RBBM_STATUS) & ~A650_RBBM_AHB_BUSY)) {
+            engine->write_index = write;
+            return 0;
+        }
+        if (elapsed == A650_CP_TIMEOUT_US)
+            return -1;
+        port->delay_us(port->context, A650_GMU_POLL_US);
+    }
+}
+
+static int engine_map(void *context, const A650Map *map)
+{
+    A650Engine *engine = context;
+    if (engine->stage != A650_ENGINE_SQE || !engine->ring_programmed || atomic_read(&engine->faulted))
+        return -1;
+    return engine->port.map(engine->port.context, map);
+}
+
+static int engine_unmap(void *context, const A650Map *map, uint64_t dummy)
+{
+    A650Engine *engine = context;
+    if (engine->stage != A650_ENGINE_SQE || !engine->ring_programmed || atomic_read(&engine->faulted))
+        return -1;
+    return engine->port.unmap(engine->port.context, map, dummy);
+}
+
+static int engine_kick(void *context, const A6xxRing *ring, uint64_t sequence, uint32_t submission_id)
+{
+    A650Engine *engine = context;
+    const A650HardwarePort *port = &engine->port;
+    if (engine->stage != A650_ENGINE_SQE || !engine->ring_programmed || atomic_read(&engine->faulted) || !sequence ||
+        sequence > UINT32_MAX || atomic_read(&engine->pending_sequence) || ring->used_words != 4 ||
+        port->read_reg(port->context, A650_CP_RB_RPTR) != engine->write_index)
+        return -1;
+
+    const uint32_t event[] = {a650_type7_header(A650_CP_EVENT_WRITE, 4), A650_EVENT_CACHE_FLUSH_TS,
+        (uint32_t)port->fence_va, (uint32_t)(port->fence_va >> 32), (uint32_t)sequence};
+    uint32_t write = engine->write_index;
+    for (size_t i = 0; i < ring->used_words; ++i) {
+        port->ring_cpu[write] = ring->words[(ring->read_pos + i) % ring->capacity];
+        write = (write + 1u) % A650_HW_RING_WORDS;
+    }
+    for (size_t i = 0; i < sizeof(event) / sizeof(event[0]); ++i) {
+        port->ring_cpu[write] = event[i];
+        write = (write + 1u) % A650_HW_RING_WORDS;
+    }
+    if (port->publish_ring(port->context) || atomic_read(&engine->faulted))
+        return -1;
+
+    _InterlockedExchange(&engine->pending_id, (long)submission_id);
+    _InterlockedExchange(&engine->pending_sequence, (long)sequence);
+    engine->write_index = write;
+    port->write_reg(port->context, A650_CP_RB_WPTR, write);
+    return 0;
+}
+
+static int engine_completed(void *context, uint64_t *sequence)
+{
+    A650Engine *engine = context;
+    if (atomic_read(&engine->faulted))
+        return -1;
+    *sequence = atomic_read(&engine->completed_sequence);
+    return 0;
+}
+
+static void engine_enable_irq(void *context)
+{
+    A650Engine *engine = context;
+    engine->port.write_reg(engine->port.context, A650_RBBM_INT_MASK, A650_IRQ_MASK);
+}
+
+static void engine_disable_irq(void *context)
+{
+    A650Engine *engine = context;
+    engine->port.write_reg(engine->port.context, A650_RBBM_INT_MASK, 0);
+}
+
+static A650IrqResult engine_interrupt(void *context, uint32_t *submission_id)
+{
+    A650Engine *engine = context;
+    const A650HardwarePort *port = &engine->port;
+    const uint32_t status = port->read_reg(port->context, A650_RBBM_INT_STATUS) & A650_IRQ_MASK;
+    if (!status)
+        return A650_IRQ_NONE;
+    port->write_reg(port->context, A650_RBBM_INT_CLEAR, status);
+    if (atomic_read(&engine->faulted))
+        return A650_IRQ_ACK;
+
+    const uint32_t pending = atomic_read(&engine->pending_sequence);
+    const uint32_t observed = status & A650_IRQ_CACHE_FLUSH_TS ? port->read_fence(port->context) : 0;
+    if ((status & A650_IRQ_CP_ERROR) || (pending && observed > pending)) {
+        _InterlockedExchange(&engine->faulted, 1);
+        port->write_reg(port->context, A650_RBBM_INT_MASK, 0);
+        if (!pending)
+            return A650_IRQ_ACK;
+        *submission_id = atomic_read(&engine->pending_id);
+        return A650_IRQ_FAULT;
+    }
+    if (!pending || observed != pending)
+        return A650_IRQ_ACK;
+    *submission_id = atomic_read(&engine->pending_id);
+    _InterlockedExchange(&engine->pending_sequence, 0);
+    _InterlockedExchange(&engine->completed_sequence, (long)observed);
+    return A650_IRQ_COMPLETE;
+}
+
+int a650_engine_close(void *context)
+{
+    A650Engine *engine = context;
+    const A650HardwarePort *port = &engine->port;
+    if (engine->ring_programmed) {
+        port->write_reg(port->context, A650_RBBM_INT_MASK, 0);
+        engine->ring_programmed = 0;
+    }
+    while (engine->stage != A650_ENGINE_OFF) {
+        if (port->stop(port->context, engine->stage))
+            return -1;
+        engine->stage = (A650EngineStage)(engine->stage - 1);
+    }
+    memset(engine, 0, sizeof(*engine));
+    return 0;
+}
+
+A650EngineStartResult a650_engine_open(A650Engine *engine, const A650HardwarePort *port, A650RenderBackend *backend)
+{
+    const A6xxProfile *profile = a6xx_profile_for_gpu(A6XX_GPU_A650);
+    if (engine->stage != A650_ENGINE_OFF || !profile || !valid_port(port))
+        return A650_START_INVALID_PORT;
+    A650GmuFirmwarePlan firmware;
+    if (a650_gmu_fw_plan(port->gmu_image, port->gmu_image_bytes, &firmware))
+        return A650_START_GMU_FIRMWARE;
+
+    static const A650EngineStartResult failures[] = {
+        A650_START_INVALID_PORT, A650_START_POWER, A650_START_SMMU,
+        A650_START_GMU, A650_START_HFI, A650_START_ZAP_LOAD, A650_START_ZAP_AUTH,
+        A650_START_SQE
+    };
+    A650EngineStartResult failure = A650_START_SQE;
+
+    engine->port = *port;
+    for (A650EngineStage stage = A650_ENGINE_POWERED; stage <= A650_ENGINE_SQE;
+         stage = (A650EngineStage)(stage + 1)) {
+        failure = failures[stage];
+        if (stage == A650_ENGINE_SQE) {
+            port->write_reg(port->context, A650_RBBM_INT_MASK, 0);
+            port->write_reg(port->context, A650_RBBM_INT_CLEAR, A650_IRQ_MASK);
+            engine->ring_programmed = 1;
+            if (port->clear_fence(port->context))
+                goto failed;
+            port->write_reg(port->context, A650_CP_RB_BASE, (uint32_t)port->ring_va);
+            port->write_reg(port->context, A650_CP_RB_BASE_HI, (uint32_t)(port->ring_va >> 32));
+            port->write_reg(port->context, A650_CP_RB_CNTL, A650_RB_CNTL_32K_NO_SHADOW);
+        }
+        if (port->start(port->context, stage, profile, stage == A650_ENGINE_GMU ? &firmware : NULL))
+            goto failed;
+        engine->stage = stage;
+        if (stage == A650_ENGINE_GMU && wait_cm3(port)) {
+            failure = A650_START_CM3_TIMEOUT;
+            goto failed;
+        }
+        if (stage == A650_ENGINE_HFI) {
+            failure = start_hfi_v2(port);
+            if (failure != A650_START_OK)
+                goto failed;
+        }
+        if (stage == A650_ENGINE_SQE && port->wait_sqe_ready(port->context, A650_SQE_TIMEOUT_MS))
+            goto failed;
+    }
+
+    /* SQE must be ready before the engine publishes either startup packet. */
+    engine->write_index = port->read_reg(port->context, A650_CP_RB_WPTR);
+    if (engine->write_index >= A650_HW_RING_WORDS ||
+        port->read_reg(port->context, A650_CP_RB_RPTR) != engine->write_index)
+        goto failed;
+
+    /* A6xx ME_INIT: enable contexts and error reporting, with header dump
+       and workarounds disabled. Secure exit runs only after ZAP auth. */
+    static const uint32_t me_init[] = {0x2fu, 3u, 0x20000000u, 0u, 0u, 0u, 0u, 0u};
+    static const uint32_t secure_mode = 0;
+    failure = A650_START_CP_INIT;
+    if (submit_startup_packet(engine, A650_CP_ME_INIT, me_init, sizeof(me_init) / sizeof(me_init[0])))
+        goto failed;
+    failure = A650_START_CP_SECURE_EXIT;
+    if (submit_startup_packet(engine, A650_CP_SET_SECURE_MODE, &secure_mode, 1))
+        goto failed;
+
+    *backend = (A650RenderBackend){engine, engine_map, engine_unmap, engine_kick,
+                                   engine_completed, a650_engine_close, engine_enable_irq, engine_disable_irq, engine_interrupt};
+    return A650_START_OK;
+
+failed:
+    (void)a650_engine_close(engine);
+    return failure;
+}

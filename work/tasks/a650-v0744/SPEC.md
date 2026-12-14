@@ -1,0 +1,2 @@
+PC only. .\run44.ps1 for APSS, late runtime publication, negative cases, ARM64 and validators. python -B bundle.py after reports. Risk 1 missed provider, leaked references, wrong PDO. Separate MMU1 diagnostic via .\probe\build.ps1 with host tests. No signing or deployment.
+Run .\probe\preflight.ps1 -SelfTest locally with fixtures only. Reject wrong provider, hash, MMU instance, device failure, missing GPU or duplicate IDs. Tablet execution deferred.

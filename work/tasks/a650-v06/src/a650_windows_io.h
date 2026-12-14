@@ -1,0 +1,104 @@
+#ifndef ELISH_A650_WINDOWS_IO_H
+#define ELISH_A650_WINDOWS_IO_H
+
+#include <ntddk.h>
+#include <dispmprt.h>
+#include "a650_engine.h"
+#include "a650_gmu_domain.h"
+
+#define ELISH_RING_BYTES (A650_HW_RING_WORDS * sizeof(uint32_t))
+#define ELISH_BOOT_DMA_BYTES (ELISH_RING_BYTES + PAGE_SIZE)
+#define ELISH_SQE_IMAGE_BYTES 31964u
+#define ELISH_SQE_DMA_BYTES (8u * A650_PAGE_BYTES)
+
+typedef struct ElishA650Resources {
+    PHYSICAL_ADDRESS gpu_base;
+    PHYSICAL_ADDRESS gmu_base;
+    ULONG gpu_length;
+    ULONG gmu_length;
+    ULONG interrupt_count;
+} ElishA650Resources;
+
+typedef struct ElishA650CpInterrupt {
+    ULONG descriptor_index;
+    ULONG vector;
+    ULONG level;
+    KAFFINITY affinity;
+} ElishA650CpInterrupt;
+
+typedef struct ElishA650RegisterMaps {
+    PVOID gpu;
+    PVOID gmu_parent;
+} ElishA650RegisterMaps;
+
+typedef struct ElishA650RegisterOps ElishA650RegisterOps;
+struct ElishA650RegisterOps {
+    HANDLE adapter;
+    DXGKCB_MAP_MEMORY map;
+    DXGKCB_UNMAP_MEMORY unmap;
+    ElishA650Resources resources;
+    /* A failed open can retain a mapping if Dxgkrnl rejects cleanup. */
+    NTSTATUS (*open)(const ElishA650RegisterOps *ops, ElishA650RegisterMaps *maps);
+    NTSTATUS (*close)(const ElishA650RegisterOps *ops, ElishA650RegisterMaps *maps);
+    /* The caller holds CM3 in reset and supplies the CPU view of coherent GMU
+       memory mapped at ICACHE IOVA 0x4000. */
+    NTSTATUS (*upload_gmu)(const ElishA650RegisterOps *ops, const ElishA650RegisterMaps *maps,
+                           PVOID icache, SIZE_T icache_bytes, const A650GmuFirmwarePlan *plan);
+    /* The platform already owns CX/RPMh and the GMU kernel context bank.
+       On failure, a nonempty domain must be retained and passed to stop_cm3. */
+    NTSTATUS (*boot_cm3)(const ElishA650RegisterOps *ops, const ElishA650RegisterMaps *maps,
+                         const ElishA650GmuDomainOps *domain_ops, ULONG hfi_iova, ULONG log_iova,
+                         ElishA650GmuDomainMemory *domain, const A650GmuFirmwarePlan *plan);
+    NTSTATUS (*stop_cm3)(const ElishA650RegisterOps *ops, const ElishA650RegisterMaps *maps,
+                         ElishA650GmuDomainMemory *domain);
+    NTSTATUS (*start_hfi)(const ElishA650RegisterMaps *maps);
+    NTSTATUS (*send_hfi)(const ElishA650RegisterMaps *maps, PVOID hfi,
+                         const ULONG *words, ULONG count);
+    NTSTATUS (*receive_hfi)(PVOID hfi, ULONG *words, ULONG capacity, ULONG *count);
+    /* Stage into a GPU-readable, CPU-coherent mapping while CP is halted.
+       CP_ME_INIT and SQE enable are separate from base programming. */
+    NTSTATUS (*stage_sqe)(const ElishA650RegisterOps *ops, const ElishA650RegisterMaps *maps,
+                          PVOID cpu, SIZE_T cpu_bytes, uint64_t gpu_va, const uint8_t *image,
+                          SIZE_T image_bytes);
+};
+
+typedef struct ElishBootDma {
+    HANDLE physical_object;
+    HANDLE adapter_object;
+    void *mapped_base;
+    SIZE_T mapped_size;
+    DXGK_ADL *adl;
+    uint32_t *ring_cpu;
+    volatile uint32_t *fence_cpu;
+    uint64_t ring_logical;
+    uint64_t fence_logical;
+} ElishBootDma;
+
+typedef struct ElishA650DmaOps ElishA650DmaOps;
+struct ElishA650DmaOps {
+    HANDLE adapter;
+    DXGKCB_CREATEPHYSICALMEMORYOBJECT create;
+    DXGKCB_DESTROYPHYSICALMEMORYOBJECT destroy;
+    DXGKCB_MAPPHYSICALMEMORY map;
+    DXGKCB_UNMAPPHYSICALMEMORY unmap;
+    DXGKCB_ALLOCATEADL allocate_adl;
+    DXGKCB_FREEADL free_adl;
+    NTSTATUS (*allocate_boot)(const ElishA650DmaOps *ops, ElishBootDma *dma);
+    void (*release_boot)(const ElishA650DmaOps *ops, ElishBootDma *dma);
+};
+
+NTSTATUS ElishFindA650Resources(const CM_RESOURCE_LIST *translated, ElishA650Resources *out);
+/* SSD3 profile candidate index only. Raw/translated pairing and IRQ ownership need separate evidence. */
+NTSTATUS ElishFindA650GfxInterruptCandidate(const CM_RESOURCE_LIST *translated, ULONG *descriptor_index);
+NTSTATUS ElishA650GmuOffset(const ElishA650Resources *resources, A650GmuRegister reg, ULONG *offset);
+/* Pair only the raw and translated lists from the same assigned PnP resources. */
+NTSTATUS ElishFindA650CpInterrupt(const CM_RESOURCE_LIST *raw, const CM_RESOURCE_LIST *translated,
+                                ElishA650CpInterrupt *out);
+NTSTATUS ElishGetA650RegisterOps(const DXGKRNL_INTERFACE *dxgk, const CM_RESOURCE_LIST *translated,
+                                ElishA650RegisterOps *out);
+NTSTATUS ElishGetA650DmaOps(const DXGKRNL_INTERFACE *dxgk, ElishA650DmaOps *out);
+/* A short-lived identity probe. It grants no SMMU domain or power reference. */
+NTSTATUS ElishProbeGpuSmmuInterface(void);
+NTSTATUS ElishValidateSqeFirmware(const uint8_t *image, SIZE_T image_bytes);
+
+#endif

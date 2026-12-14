@@ -1,0 +1,9 @@
+9	PASS last DDR key reserved for GPU release on both slots including unchanged demand
+10	PASS captured grant lifetime, two retained notices, full queue, release and blocked retirement on both slots
+11	PASS deferred completion on both slots, 64-bit token, wrong cookie/slot/DRV/client/IRQL, busy, partial, duplicate
+12	PASS DDR messages and addresses, 7 partial masks per slot, read failure after partial, unknown status, late full ACK
+13	PASS 180 full ACKs with extra status bits rejected across MC0 SH0 ACV and both slots, clean retry without resend
+14	PASS same APSS notice resumes five successive verification failures per slot, no recapture, duplicate store or early receipt
+15	PASS 10 post-ACK read failures on both slots, no duplicate trigger, cleanup write or IRQ clear
+16	PASS both ACTIVE slots, concurrent pin/retire, 32 bad grants incl display, wrong DRV, offset, stale token, no foreign accesses
+22	PASS WDK ARM64 /analyze SHA256=74BCC6FAFDB597523ED43BF1DA2F163D9F2F4207EC2FB574C913369506C88999

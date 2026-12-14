@@ -1,0 +1,343 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\elishnt-r7\\src\\elishnt.c" "b/C:\\elish-pc\\work\\dev\\team-elishnt-r8d\\src\\elishnt.c"
+index 756e0ab..8c3fcd7 100644
+--- "a/C:\\elish-pc\\work\\dev\\elishnt-r7\\src\\elishnt.c"
++++ "b/C:\\elish-pc\\work\\dev\\team-elishnt-r8d\\src\\elishnt.c"
+@@ -161,8 +161,8 @@
+ #define QCPEP_CTX_MODE_COUNT            0x00000620UL  /* ULONG */
+ #define QCPEP_SOBJ_RVA                  0x001C8AD0UL  /* sleep-set object (&DAT_1401c8ad0), NOT ctx */
+ #define QCPEP_SOBJ_BYTES                0x000000A8UL  /* through +0xA0 + 8 */
+-#define QCPEP_CTX_SLEEP_COUNT           0x00000098UL  /* ULONG, relative to QCPEP_SOBJ_RVA */
+-#define QCPEP_CTX_SLEEP_ARRAY           0x000000A0UL  /* ptr -> 0x158 records */
++#define QCPEP_SOBJ_SLEEP_COUNT          0x00000098UL  /* ULONG, relative to QCPEP_SOBJ_RVA */
++#define QCPEP_SOBJ_SLEEP_ARRAY          0x000000A0UL  /* ptr -> 0x158 records */
+ #define QCPEP_SLEEP_STRIDE              0x00000158UL
+ #define QCPEP_SLEEP_DESC_OFF            0x00000038UL
+ #define QCPEP_SLEEP_DESC_SIZE           0x00000028UL
+@@ -464,7 +464,13 @@ typedef struct _EXT {
+     volatile BOOLEAN DisplayKnown; /* at least one display callback seen */
+     BOOLEAN PostOnPending;         /* need a +2 s sample after display on */
+     LARGE_INTEGER PostOnAt;        /* absolute KeQuerySystemTime deadline */
++    BOOLEAN WakeFlushPending;      /* need a +3 s unified flush after display on */
++    LARGE_INTEGER WakeFlushAt;     /* absolute KeQuerySystemTime deadline */
+     BOOLEAN SleepReadFailed;       /* sleeptick read failed: no reads this sleep */
++    BOOLEAN UbrVerified;           /* UBR check passed */
++    ULONG UbrRetryCount;           /* current retry count */
++    LARGE_INTEGER UbrRetryAt;      /* absolute time of next retry */
++    BOOLEAN UbrUnavailableLogged;  /* 'ubr-unavailable' logged */
+ 
+     PVOID DisplayHandle;
+     PVOID EpochHandle;
+@@ -1301,11 +1307,11 @@ static ULONG QcpepBuildLine(PEXT E, const LARGE_INTEGER *Now,
+            to the object returned by FUN_140035338 = &DAT_1401c8ad0
+            (qcpep8250.c:19921, used by 0x30B10), NOT to ctx 0x1C7780. */
+         ArrOk = RvaInImage((PVOID)E->QcpepBase, QCPEP_SOBJ_RVA, QCPEP_SOBJ_BYTES) &&
+-                SafeRead64(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_CTX_SLEEP_ARRAY, &SleepArr) &&
++                SafeRead64(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_SOBJ_SLEEP_ARRAY, &SleepArr) &&
+                 SleepArr && IsKernelVa(SleepArr) && (SleepArr & 7) == 0 &&
+                 MmIsAddressValid((PVOID)SleepArr);
+         if (!RvaInImage((PVOID)E->QcpepBase, QCPEP_SOBJ_RVA, QCPEP_SOBJ_BYTES) ||
+-            !SafeRead32(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_CTX_SLEEP_COUNT, &Sn)) {
++            !SafeRead32(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_SOBJ_SLEEP_COUNT, &Sn)) {
+             SbStr(&B, " sl=na");
+             ++Bad;
+         } else {
+@@ -2332,9 +2338,18 @@ static BOOLEAN ReadOrLog(PEXT E, PVALUES V, const LARGE_INTEGER *Now)
+     return FALSE;
+ }
+ 
++static NTSTATUS PerformInitialization(PEXT E);
++
+ static VOID ThreadProc(PVOID Context)
+ {
+     PEXT E = (PEXT)Context;
++    NTSTATUS St;
++
++    St = PerformInitialization(E);
++    if (!NT_SUCCESS(St)) {
++        PsTerminateSystemThread(St);
++        return;
++    }
+ 
+     for (;;) {
+         KWAIT_BLOCK Wb[2];
+@@ -2413,29 +2428,34 @@ static VOID ThreadProc(PVOID Context)
+             if (E->DisplayValue != 0) {
+                 E->PostOnAt.QuadPart = Now.QuadPart + POST_ON_SAMPLE_100NS;
+                 E->PostOnPending = TRUE;
+-                /* New wake period: allow one sleep-tick attempt again. */
+-                E->SleepReadFailed = FALSE;
+-                /* Display is on: write everything buffered during sleep
+-                   right after this first sample. */
+-                FlushLogEx(E, TRUE, TRUE);
+-                /* Drain the Q= lines buffered during sleep as well. */
+-                QFlush(E, TRUE);
+-            } else {
+-                E->PostOnPending = FALSE;
+-                /* Suppressed while the display is off (no-op unless
+-                   SleepFlush=1). */
+-                FlushLog(E, TRUE);
+-            }
+-            E->LastFlush = Now;
+-        }
++    /* New wake period: allow one sleep-tick attempt again. */
++    E->SleepReadFailed = FALSE;
++    /* Display is on: defer log flush by 3 s. */
++    E->WakeFlushAt.QuadPart = Now.QuadPart + (3LL * 10000000LL);
++    E->WakeFlushPending = TRUE;
++} else {
++    E->PostOnPending = FALSE;
++    /* Suppressed while the display is off (no-op unless
++       SleepFlush=1). */
++    FlushLog(E, TRUE);
++}
++E->LastFlush = Now;
++}
+ 
+-        DidEpoch = (PendingEpoch != 0);
+-        if (DidEpoch) {
+-            AppendRecord(E, &V, SRC_EPOCH, (ULONG)E->EpochValue,
+-                         0, &Now, &Qpc);
+-            FlushLog(E, TRUE);
+-            E->LastFlush = Now;
+-        }
++DidEpoch = (PendingEpoch != 0);
++if (DidEpoch) {
++AppendRecord(E, &V, SRC_EPOCH, (ULONG)E->EpochValue,
++             0, &Now, &Qpc);
++FlushLog(E, TRUE);
++E->LastFlush = Now;
++}
++
++/* 3 s unified flush after display on. */
++if (E->WakeFlushPending && Now.QuadPart >= E->WakeFlushAt.QuadPart) {
++    FlushLogEx(E, TRUE, TRUE);
++    QFlush(E, TRUE);
++    E->WakeFlushPending = FALSE;
++}
+ 
+         /* Display off, plain timeout: one read-only sample, appended to the
+            ring only if it differs from the newest record.  Nothing is
+@@ -2709,10 +2729,9 @@ static VOID LogStartHeader(PEXT E)
+ 
+     if (!E->LogBuf) return;
+     SbInit(&B, E->LogBuf, E->LogBufSize);
+-    SbStr(&B, "# elishnt start ver=r7 build=");
++    SbStr(&B, "# elishnt start build=");
+     SbU64(&B, E->Build);
+-    SbStr(&B, " ubr=");
+-    SbU64(&B, E->Ubr);
++    SbStr(&B, " ver=r8 ubr=");
+     SbStr(&B, " ubr_hex=0x");
+     SbHex(&B, E->Ubr, 8);
+     SbStr(&B, " ntsize=0x");
+@@ -2811,18 +2830,6 @@ static BOOLEAN UbrAllowed(ULONG Ubr)
+ static NTSTATUS Start(PEXT E)
+ {
+     NTSTATUS St;
+-    ULONG Guard = 1, Interval = DEFAULT_INTERVAL_MS, Lines = LOG_DEFAULT_LINES;
+-    ULONG SleepFlush = 0;
+-    ULONG64 Base1 = 0, Base2;
+-    ULONG Size = 0, TimeStamp = 0;
+-    ULONG Build = 0, Ubr = 0xFFFFFFFFUL;
+-    RTL_OSVERSIONINFOW Vi;
+-    VALUES V;
+-    ULONG FailId = 0;
+-    ULONG64 FailAddr = 0;
+-    LARGE_INTEGER Now, Qpc;
+-    ULONG BadRva = 0;
+-    const char *BadName = NULL;
+ 
+     if (E->Started) return STATUS_SUCCESS;
+ 
+@@ -2862,10 +2869,73 @@ static NTSTATUS Start(PEXT E)
+     E->QcpepLastLog.QuadPart = 0;
+     E->QWriteSeq = 0;
+     E->QFlushedSeq = 0;
++    E->UbrVerified = FALSE;
++    E->UbrRetryCount = 0;
++    E->UbrRetryAt.QuadPart = 0;
+ 
+     St = AllocResources(E);
+     if (!NT_SUCCESS(St)) return St;
+ 
++    /* Start the worker thread; it will perform the UBR check and initialization */
++    KeInitializeEvent(&E->StopEvent, NotificationEvent, FALSE);
++    KeInitializeEvent(&E->WakeEvent, NotificationEvent, FALSE);
++    St = StartThread(E);
++    if (!NT_SUCCESS(St)) {
++        ReleaseResources(E);
++        return St;
++    }
++
++    E->Started = TRUE;
++    return STATUS_SUCCESS;
++}
++
++static VOID Stop(PEXT E)
++{
++    /* The task requires the accumulated sleep journal to be written at Stop,
++       even if the display is still off.  This is the only exception to the
++       "no I/O while display off" rule (besides SleepFlush=1). */
++    E->Stopping = TRUE;
++
++    if (E->DisplayHandle) {
++        PoUnregisterPowerSettingCallback(E->DisplayHandle);
++        E->DisplayHandle = NULL;
++    }
++    if (E->EpochHandle) {
++        PoUnregisterPowerSettingCallback(E->EpochHandle);
++        E->EpochHandle = NULL;
++    }
++
++    if (E->Thread) {
++        KeSetEvent(&E->StopEvent, IO_NO_INCREMENT, FALSE);
++        KeWaitForSingleObject(E->Thread, Executive, KernelMode, FALSE, NULL);
++        ObDereferenceObject(E->Thread);
++        E->Thread = NULL;
++    }
++
++    if (E->LogBuf) {
++        FlushLogEx(E, TRUE, TRUE);
++        QFlush(E, TRUE);
++        LogString(E, "# elishnt stop");
++    }
++    E->Started = FALSE;
++    E->Stopping = FALSE;
++    ReleaseResources(E);
++}
++
++static NTSTATUS PerformInitialization(PEXT E)
++{
++    NTSTATUS St;
++    ULONG Guard = 1, Interval = DEFAULT_INTERVAL_MS, Lines = LOG_DEFAULT_LINES;
++    ULONG SleepFlush = 0;
++    ULONG64 Base1 = 0, Base2;
++    ULONG Size = 0, TimeStamp = 0;
++    VALUES V;
++    ULONG FailId = 0;
++    ULONG64 FailAddr = 0;
++    LARGE_INTEGER Now, Qpc;
++    ULONG BadRva = 0;
++    const char *BadName = NULL;
++
+     St = OpenParams(E, &Guard, &Interval, &Lines, &SleepFlush);
+     if (!NT_SUCCESS(St)) {
+         SB B;
+@@ -2881,40 +2951,30 @@ static NTSTATUS Start(PEXT E)
+     }
+     E->IntervalMs = Interval;
+     E->LogLines = Lines;
+-    /* Literal parameter contract: exactly 1 restores the old on-disk sleep
+-       log; the default 0 (and any other value) keeps sleep I/O suppressed. */
+     E->SleepFlush = (SleepFlush == 1) ? TRUE : FALSE;
+ 
+-    /* ---- version gate: no kernel-memory reads before this passes ---- */
+-    RtlZeroMemory(&Vi, sizeof(Vi));
+-    Vi.dwOSVersionInfoSize = sizeof(Vi);
+-    St = RtlGetVersion(&Vi);
+-    if (NT_SUCCESS(St)) Build = Vi.dwBuildNumber;
+-    {
+-        NTSTATUS Ust = ReadUbr(&Ubr);
+-        if (!NT_SUCCESS(Ust)) Ubr = 0xFFFFFFFFUL;
+-    }
+-    E->Build = Build;
+-    E->Ubr = Ubr;
+-    if (!NT_SUCCESS(St) || Build != EXPECTED_BUILD || !UbrAllowed(Ubr)) {
+-        SB B;
+-        if (E->LogBuf) {
+-            SbInit(&B, E->LogBuf, E->LogBufSize);
+-            SbStr(&B, "# elishnt version mismatch: build=");
+-            SbU64(&B, Build);
+-            SbStr(&B, " ubr=");
+-            SbU64(&B, Ubr);
+-            SbStr(&B, " (0x");
+-            SbHex(&B, Ubr, 8);
+-            SbStr(&B, ") expected=");
+-            SbU64(&B, EXPECTED_BUILD);
+-            SbStr(&B, ".4343|");
+-            SbU64(&B, EXPECTED_BUILD);
+-            SbStr(&B, ".4349; no reads\n");
+-            LogWrite(E, B.Buf, B.Len, TRUE);
++    /* ---- UBR Retry Logic ---- */
++    while (E->UbrRetryCount < 120) {
++        St = ReadUbr(&E->Ubr);
++        if (NT_SUCCESS(St) && UbrAllowed(E->Ubr)) {
++            E->UbrVerified = TRUE;
++            break;
+         }
++
++        E->UbrRetryCount++;
++        
++        if (E->UbrRetryCount == 120 && !E->UbrUnavailableLogged) {
++            LogString(E, "# ubr-unavailable");
++            E->UbrUnavailableLogged = TRUE;
++        }
++
++        /* Wait 5 seconds before retrying */
++        KeDelayExecutionThread(KernelMode, FALSE, (PLARGE_INTEGER)&(LARGE_INTEGER){.QuadPart = -50000000LL});
++    }
++
++    if (!E->UbrVerified) {
+         ReleaseResources(E);
+-        return STATUS_REVISION_MISMATCH;
++        return STATUS_DEVICE_CONFIGURATION_ERROR;
+     }
+ 
+     /* ---- Guard: nonzero means "the previous first cycle died" ---- */
+@@ -3030,12 +3090,6 @@ static NTSTATUS Start(PEXT E)
+ 
+     KeInitializeEvent(&E->StopEvent, NotificationEvent, FALSE);
+     KeInitializeEvent(&E->WakeEvent, NotificationEvent, FALSE);
+-    St = StartThread(E);
+-    if (!NT_SUCCESS(St)) {
+-        LogString(E, "# elishnt PsCreateSystemThread failed (Guard already 0)");
+-        ReleaseResources(E);
+-        return St;
+-    }
+ 
+     St = PoRegisterPowerSettingCallback(E->Self, &gDisplayStateGuid,
+                                         DisplayCallback, E,
+@@ -3055,42 +3109,10 @@ static NTSTATUS Start(PEXT E)
+     }
+ 
+     E->Started = TRUE;
++    E->UbrVerified = TRUE;
+     return STATUS_SUCCESS;
+ }
+ 
+-static VOID Stop(PEXT E)
+-{
+-    /* The task requires the accumulated sleep journal to be written at Stop,
+-       even if the display is still off.  This is the only exception to the
+-       "no I/O while display off" rule (besides SleepFlush=1). */
+-    E->Stopping = TRUE;
+-
+-    if (E->DisplayHandle) {
+-        PoUnregisterPowerSettingCallback(E->DisplayHandle);
+-        E->DisplayHandle = NULL;
+-    }
+-    if (E->EpochHandle) {
+-        PoUnregisterPowerSettingCallback(E->EpochHandle);
+-        E->EpochHandle = NULL;
+-    }
+-
+-    if (E->Thread) {
+-        KeSetEvent(&E->StopEvent, IO_NO_INCREMENT, FALSE);
+-        KeWaitForSingleObject(E->Thread, Executive, KernelMode, FALSE, NULL);
+-        ObDereferenceObject(E->Thread);
+-        E->Thread = NULL;
+-    }
+-
+-    if (E->LogBuf) {
+-        FlushLogEx(E, TRUE, TRUE);
+-        QFlush(E, TRUE);
+-        LogString(E, "# elishnt stop");
+-    }
+-    E->Started = FALSE;
+-    E->Stopping = FALSE;
+-    ReleaseResources(E);
+-}
+-
+ /* ------------------------------------------------------------------ */
+ /* WDM plumbing                                                        */
+ /* ------------------------------------------------------------------ */

@@ -1,0 +1,2 @@
+Только ПК. Связать общий DDR, MMU1 и публикацию WDDM с проверкой IRQ. Проверить .\run43.ps1, python -B verify42.py, python -B bundle.py. Риск 1 — потеря запроса или ранний drain. Проверить ошибку подключения, USB, таймаут, повтор, IRQ и освобождение. Без планшета, подписи или KD.
+Сверка поставщика по архиву — python -B ../gpu0-trial-20261213/end-to-end/gmu-owner/verify.py. После добавления теста IB повтор .\tests\run-tests.ps1. Ожидаются один IRQ, DPC и fence 43.

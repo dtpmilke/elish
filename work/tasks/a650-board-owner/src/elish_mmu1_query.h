@@ -1,0 +1,42 @@
+#pragma once
+/* Archived qcsmmu-hupcf v1. No table slot beyond INTERFACE is consumed. */
+typedef struct ElishMmu1Header {
+    INTERFACE header;
+    UCHAR opaque[0x198-sizeof(INTERFACE)];
+} ElishMmu1Header;
+C_ASSERT(sizeof(ElishMmu1Header)==0x198);
+
+/* Caller pins the file for this exact PDO stack until dereference returns. */
+static NTSTATUS QueryMmu1Header(PDEVICE_OBJECT target)
+{
+    static const GUID id={0xfbf4f730,0x5d06,0x4b12,{0xa3,0xe3,0x83,0xbd,0x94,0xed,0x1a,0x45}};
+    if (!target || KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
+    ElishMmu1Header result={0};
+    KEVENT done;
+    IO_STATUS_BLOCK iosb={0};
+    iosb.Status=STATUS_NOT_SUPPORTED;
+    KeInitializeEvent(&done,NotificationEvent,FALSE);
+    PIRP irp=IoBuildSynchronousFsdRequest(IRP_MJ_PNP,target,NULL,0,NULL,&done,&iosb);
+    if (!irp) return STATUS_INSUFFICIENT_RESOURCES;
+    irp->IoStatus.Status=STATUS_NOT_SUPPORTED;
+    irp->IoStatus.Information=0;
+    PIO_STACK_LOCATION s=IoGetNextIrpStackLocation(irp);
+    s->MinorFunction=IRP_MN_QUERY_INTERFACE;
+    s->Parameters.QueryInterface.InterfaceType=&id;
+    s->Parameters.QueryInterface.Size=(USHORT)sizeof(result);
+    s->Parameters.QueryInterface.Version=1;
+    s->Parameters.QueryInterface.Interface=&result.header;
+    s->Parameters.QueryInterface.InterfaceSpecificData=NULL;
+    NTSTATUS status=IoCallDriver(target,irp);
+    if (status==STATUS_PENDING) {
+        KeWaitForSingleObject(&done,Executive,KernelMode,FALSE,NULL);
+        status=iosb.Status;
+    }
+    if (status!=STATUS_SUCCESS) return NT_SUCCESS(status) ? STATUS_INVALID_DEVICE_STATE : status;
+    INTERFACE h=result.header;
+    if (!h.InterfaceDereference) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    status=(h.Size==sizeof(result) && h.Version==1 && h.InterfaceReference && h.Context)
+        ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+    h.InterfaceDereference(h.Context);
+    return status;
+}

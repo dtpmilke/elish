@@ -1,0 +1,69 @@
+--- a/data/share/PcieInitDxe.c	2026-11-05
++++ b/work/dev/wifi-gpio20/PcieInitDxe.c	2026-11-05
+@@ -4,4 +4,5 @@
+  * Linux pcie-qcom (1_9_0), phy-qcom-qmp-pcie (sm8250 gen3x1), gcc-sm8250, cnss2 WLAN_EN.
+  * MCFG ставится ТОЛЬКО если линк поднялся и на шине 1 есть устройство — иначе pci.sys
+- * не тронет выключенный контроллер. Итог пишется в переменную ElishPcie (BS|RT, volatile).
++ * не тронет выключенный контроллер. Итог пишется в переменную ElishPcie (BS|RT, volatile);
++ * Res[4]/Res[5] — обратное чтение CFG/IO GPIO20 после настройки WLAN_EN.
+  */
+@@ -53,6 +54,10 @@
+   }
+   return (R(A) & Mask) == Want;
+ }
+ 
++/* Обратное чтение GPIO20 для ElishPcie: доказательство, что CFG/IO легли как задумано. */
++STATIC UINT32 mGpio20Cfg = 0xFFFFFFFF;
++STATIC UINT32 mGpio20Io  = 0xFFFFFFFF;
++
+ STATIC VOID
+ GpioOut(UINTN N, UINT32 Func, UINT32 Pull, BOOLEAN High)
+@@ -154,6 +159,14 @@
+   GpioOut(79, 0, 1, FALSE);           /* PERST# в сбросе */
+   GpioIn(80, 1, 3);                   /* CLKREQ: pci_e0, pull-up */
+   GpioIn(81, 0, 3);                   /* WAKE: вход, pull-up */
+   GpioOut(20, 0, 1, TRUE);            /* WLAN_EN */
++  /* Linux cnss_wlan_en_active (live.dts:13080-13093): gpio, pull-up, drive 16 мА, output-high.
++   * GpioOut уже выставил IO=high и OE, но drive[8:6]=0 (2 мА) и pull-down; одной записью CFG
++   * доводим до 0x3C3 = pull-up(3) | func(0) | drive 7 (16 мА) | OE(bit9). GpioOut не меняем,
++   * чтобы побайтно сохранить поведение GPIO21/79/80/81. */
++  W(TLMMN + 20 * 0x1000, 0x3C3u);
+   GpioOut(21, 0, 1, TRUE);            /* BT_EN (QCA6390, DT bt_qca6390 qca,bt-reset-gpio) */
+   Ms(100);
++  /* только чтение после записи: что реально лежит в TLMM (проверка, а не самонадеянность) */
++  mGpio20Cfg = R(TLMMN + 20 * 0x1000);
++  mGpio20Io  = R(TLMMN + 20 * 0x1000 + 4);
+@@ -243,6 +256,6 @@
+   EFI_ACPI_TABLE_PROTOCOL *Acpi;
+   ELISH_MCFG               T;
+   UINTN                    Key;
+-  UINT32                   Res[4];
++  UINT32                   Res[6];
+   EFI_STATUS               St = EFI_NOT_STARTED;
+   STATIC EFI_GUID          VarGuid = { 0x3f7b2c1e, 0x9a4d, 0x4e6b, { 0x8c, 0x55, 0xe1, 0x15, 0x0a, 0x7f, 0x0c, 0x01 } };
+@@ -250,4 +263,6 @@
+   gBS->CloseEvent(Event);          /* ReadyToBoot может прийти несколько раз */
+ 
+   Res[1] = 0;
++  Res[4] = 0xFFFFFFFF;
++  Res[5] = 0xFFFFFFFF;
+   if (gST->ConOut != NULL) gST->ConOut->OutputString(gST->ConOut, L"elish PCIe0: start\r\n");
+@@ -261,6 +276,8 @@
+     }
+   }
+   Res[0] = BringUp(&Res[1]);
++  Res[4] = mGpio20Cfg;             /* обратное чтение CFG GPIO20 (ожидается 0x3C3) */
++  Res[5] = mGpio20Io;              /* обратное чтение IO GPIO20 (ожидается 0x2) */
+   {
+     UINT32 Smr = (Res[0] == 0) ? SmmuBypassPcie() : 0xFF;
+     CHAR16 Sm[80];
+@@ -289,6 +306,7 @@
+   Res[3] = (UINT32)St;
+   {
+-    CHAR16 Msg[160];
+-    UnicodeSPrint(Msg, sizeof(Msg), L"elish PCIe0: step %u id %08x lnksta %08x mcfg %r\r\n", Res[0], Res[1], Res[2], St);
++    CHAR16 Msg[192];
++    UnicodeSPrint(Msg, sizeof(Msg), L"elish PCIe0: step %u id %08x lnksta %08x mcfg %r gpio20 cfg %08x io %08x\r\n",
++                  Res[0], Res[1], Res[2], St, Res[4], Res[5]);
+     if (gST->ConOut != NULL) gST->ConOut->OutputString(gST->ConOut, Msg);
+   }

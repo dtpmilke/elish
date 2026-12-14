@@ -1,0 +1,67 @@
+--- p3/src/plat.c	2026-11-05 18:55:19.811541300 +0400
++++ p3b/src/plat.c	2026-11-05 19:53:46.232475500 +0400
+@@ -159,6 +159,8 @@
+     ULONG               DspLife;
+     BOOLEAN             DspPlayOn;       /* фронт потока: PlayStart отправлен, ждём PlayStop */
+     ULONG               DspPlayStarts[8], DspPlayStops[8];
++    ULONG               DspMboxErr[8];   /* D6: ошибки ответа mailbox в PlayStart/PlayStop */
++    ULONG               DspPlayStartUs, DspPlayStopUs;   /* D4: максимум, мкс (весь фронт, все усилители) */
+     CS_WMFW            *Fw;              /* только на время AmpsUp */
+     CS_BIN             *Bin;
+     DECLSPEC_ALIGN(8) UCHAR Burst[8 + 4080 + 8];   /* burst I2C: BE32 адрес + чанк / чтение с +8 */
+@@ -508,7 +510,10 @@
+ 
+ #include "dsp.h"
+ 
+-/* под AmpLock: записать громкость во все включённые усилители, где она изменилась */
++/* под AmpLock: записать громкость во все включённые усилители, где она изменилась.
++ * D2: усилители с AmpMode MUTED/OFF не трогаем и громкость на заглушенных не поднимаем —
++ * mute после DspPlayStop (DspLife, поток стоит) и после отказа монитора (MUTED) держится до
++ * легитимного старта: run-фронт зовёт DspPlayStart (AmpVolCur=MUTE) и затем ApplyVolumes. */
+ static VOID ApplyVolumes(PELISH_PLAT c)
+ {
+     ULONG i;
+@@ -516,6 +521,8 @@
+         ULONG reg;
+         WDFIOTARGET t;
+         if (!(c->AmpOn & (1u << i))) continue;
++        if (c->AmpMode[i] == ELW_AM_MUTED || c->AmpMode[i] == ELW_AM_OFF) continue;   /* [D2] */
++        if (c->DspLife && !c->DspPlayOn && c->AmpMode[i] == ELW_AM_DSP) continue;      /* [D2] */
+         reg = VolRegAmp(c, i);
+         if (reg == c->AmpVolCur[i]) continue;
+         t = AmpOpen(c, i);
+@@ -970,14 +977,24 @@
+              * не под спинлоком и не в StateChange (mailbox/I2C занимают мс); только биты DspOkMask;
+              * возврат из PAUSE (TopUp) — тот же фронт !run→run. Уровни — только ApplyVolumes. */
+             if (c->DspLife && run != c->DspPlayOn) {
+-                ULONG i;
++                ULONG i, us;
++                LARGE_INTEGER pt0;
+                 AmpLock(c);
+                 if (c->AmpsReady) {
++                    pt0 = KeQueryPerformanceCounter(NULL);          /* D4: замер фронта */
+                     for (i = 0; i < 8; i++) {
+                         if (!(c->DspOkMask & (1u << i)) || c->AmpMode[i] != ELW_AM_DSP) continue;
+                         if (run) DspPlayStart(c, i);
+                         else     DspPlayStop(c, i);
+                     }
++                    us = UsSince(c, pt0.QuadPart);
++                    if (run) {
++                        if (us > c->DspPlayStartUs) c->DspPlayStartUs = us;
++                        RegDw(c, L"DspPlayStartUs", c->DspPlayStartUs);
++                    } else {
++                        if (us > c->DspPlayStopUs) c->DspPlayStopUs = us;
++                        RegDw(c, L"DspPlayStopUs", c->DspPlayStopUs);
++                    }
+                     if (run) ApplyVolumes(c);
+                 }
+                 c->DspPlayOn = run;
+@@ -1103,6 +1120,8 @@
+     RtlZeroMemory(c->DspTempPrev, sizeof(c->DspTempPrev));
+     RtlZeroMemory(c->DspPlayStarts, sizeof(c->DspPlayStarts));
+     RtlZeroMemory(c->DspPlayStops, sizeof(c->DspPlayStops));
++    RtlZeroMemory(c->DspMboxErr, sizeof(c->DspMboxErr));
++    c->DspPlayStartUs = c->DspPlayStopUs = 0;
+     c->DspPlayOn = FALSE;
+     c->DspOkMask = c->DspFailMask = c->DspFaultMask = c->DspCoreMask = 0;
+     DspReadCfg(c);                     /* до создания Topology: от неё зависит диапазон громкости */

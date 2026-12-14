@@ -1,0 +1,376 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\thermal-ctl\\src\\elishtsens.c" "b/C:\\elish-pc\\work\\dev\\thermal-ctl2\\src\\elishtsens.c"
+index 6550bb6..dec0363 100644
+--- "a/C:\\elish-pc\\work\\dev\\thermal-ctl\\src\\elishtsens.c"
++++ "b/C:\\elish-pc\\work\\dev\\thermal-ctl2\\src\\elishtsens.c"
+@@ -10,27 +10,36 @@
+  * Значения пишутся в HKLM\SYSTEM\CurrentControlSet\Services\elishtsens\Readings:
+  * DWORD на включённый сенсор (милли°C, со знаком), ValidMask (бит n = канал n: 0-15 tsens0,
+  * 16-31 tsens1), Status ("ok"/"no-valid"/"not-ready"/"not-initialized").
+- * Опрос раз в 2 с (work item на PASSIVE). Параметры службы: OneShot=1 — «шаг 0» (один опрос
+- * и стоп), Guard=1 — защита от цикла падений (как elishbat).
++ * Опрос TSENS раз в 2 с (work item на PASSIVE); параметры службы: OneShot=1 — «шаг 0»
++ * (один опрос и стоп), Guard=1 — защита от цикла падений (как elishbat).
+  *
+- * Блок «температура → ограничение» (thermal-ctl): по максимальной температуре кластера
+- * ступени потолка частоты CPU с гистерезисом. Пороги: Silver 85/95 °C (в DT нет cpufreq-trip
+- * для серебра), Gold/Prime 75/95 °C (DT cpufreq-1x-config 75 °C, live.dts:1209-1214; 95 °C —
+- * уровень pop/gpu-trip), критическая 115 °C (DT -usr active-config1, live.dts:563-566),
+- * мин-частота при T ≥ 110 °C (critical−5, совпадает с DT isolate-trip), возврат −5 °C.
+- * Потолок применяется записью индекса LUT в EPSS_PERF_STATE (+0x320) — тот же механизм,
+- * что у elishepss: минимум (базовая ступень из elishepss\Parameters, потолок ступени).
+- * Владелец регистра: elishtsens при ThermCtl=1 (elishepss в этом режиме останавливается —
+- * иначе его тик 1 с поднимал бы ступень обратно); при ThermCtl=0 EPSS не трогается вовсе.
+- * Ключ ThermCtl (DWORD, 0 = только чтение как раньше). Журнал раз за проход в Readings:
++ * Блок «температура → ограничение» (thermal-ctl2): при ThermCtl=1 elishtsens ПОЛНОСТЬЮ
++ * заменяет elishepss (тот отключается службой, Start=4): раз в 1 с БЕЗУСЛОВНОЙ перезаписью
++ * держит min(база, потолок) в EPSS_PERF_STATE (+0x320) — прошивка сбрасывает ступени при
++ * включении кластеров (elishepss.c:6-8), поэтому «записал, если отличается» недостаточно.
++ * База — elishepss\Parameters Silver/Gold/Prime (нет ключа → дефолты 16/13/12,
++ * elishepss.c:30-32; 0xFFFFFFFF — домен не трогаем, elishepss.c:53). Потолок — ступени по
++ * Tmax кластера: Silver 85/95 °C (НАШИ пороги: в DT cpufreq-trip для silver нет),
++ * Gold/Prime 75/95 °C (DT cpufreq-1x-config 0x124f8 = 75, pop/gpu-trip 0x17318 = 95),
++ * мин-частота при 110 °C. Порог 115 °C (0x1c138) — passive-trip зон *-usr (в DT trips
++ * critical/hot НЕТ), возврат −5 °C. Температура принимается только −20..150 °C; ступень
++ * вверх — подтверждение двумя проходами подряд, при быстром нагреве (≥ T2 сразу) —
++ * прыжок сразу на нужную ступень (не по одной).
++ * Защита от двух писателей: Start elishepss ≠ 4 → EPSS не трогаем, ThermState =
++ * 0xFFFFFFFF («elishepss активен»); перед записью читаем PERF_STATE: чужое значение при
++ * интервале <1 с с прошлой НАШЕЙ записи → счётчик ThermOverrides (Readings).
++ * Владелец +0x320: ThermCtl=1 — только elishtsens; ThermCtl=0 — EPSS не трогается вовсе
++ * (elishepss как есть). Журнал раз за проход (2 с) в Readings, без ZwFlushKey, вне замков:
+  * ThermTmax (макс. температура кластеров, милли°C), ThermCap (глобальная ступень 0..3),
+- * ThermState (ступени доменов: Silver | Gold<<4 | Prime<<8). Без ZwFlushKey, вне замков.
+- * Таймер KTIMER+DPC→work не гасится при погашенном экране (как и раньше).
++ * ThermState (Silver | Gold<<4 | Prime<<8; 0xFFFFFFFF = elishepss активен), ThermOverrides.
++ * Таймер KTIMER+DPC→work не гасится при погашенном экране (как и раньше): тик 1 с —
++ * удержание EPSS; чтение TSENS и журнал — каждый 2-й тик (раз в 2 с, как d4-tsens).
+  */
+ #include <ntddk.h>
+ 
+ #define TAG_POOL      'stse'
+-#define POLL_SEC      2
++#define POLL_SEC      2       /* чтение TSENS и журнал (как d4-tsens) */
++#define TICK_SEC      1       /* тик удержания EPSS при ThermCtl=1 (как elishepss.c:122-123) */
+ #define MAP_SZ        0x1000
+ #define NCH           16
+ 
+@@ -52,19 +61,28 @@
+ #define EPSS_LUT_MAX  40
+ #define EPSS_LUT_ROW  4
+ 
++/* защита от двух писателей (thermal-ctl2): elishepss должен быть отключён службой */
++#define ELISHEPSS_START_DISABLED  4u      /* SERVICE_DISABLED: только тогда +0x320 наш */
++#define THERMSTATE_EPSS_ACTIVE    0xFFFFFFFFu   /* ThermState: «elishepss активен» */
++
+ /* кластерные маски каналов tsens0 (live.dts): silver cpu-0-0..3 = ch1..4,
+    big (gold+prime) cpu-1-0..7 = ch7..14 (elishtsens, карта каналов; live.dts:1100,1203) */
+ #define CLS_SILVER_MASK   0x1eu
+ #define CLS_BIG_MASK      0xff00u
+ 
+-/* пороги ступеней (милли°C) и гистерезис */
+-#define T1_SILVER   85000L    /* нет DT cpufreq-trip для silver — порог 85/95 по умолчанию */
+-#define T2_SILVER   95000L
++/* пороги ступеней (милли°C) и гистерезис; в DT trips critical/hot НЕТ (все passive),
++   115 °C = passive-trip 0x1c138; пороги silver 85/95 — НАШИ (не DT) */
++#define T1_SILVER   85000L    /* НАШ порог (не DT): cpufreq-trip для silver в DT нет */
++#define T2_SILVER   95000L    /* НАШ порог (не DT) */
+ #define T1_BIG      75000L    /* DT cpufreq-1x-config 0x124f8 = 75 °C (live.dts:1209-1214) */
+ #define T2_BIG      95000L    /* второй DT-уровень pop/gpu-trip 0x17318 = 95 °C (live.dts:1017) */
+-#define T_CRIT     115000L    /* DT -usr active-config1 0x1c138 = 115 °C (live.dts:563-566) */
+-#define T_MINFREQ  (T_CRIT - 5000L)   /* critical−5 = 110 °C = DT isolate-trip (live.dts:1216-1221) */
++#define T_CRIT     115000L    /* DT passive-trip 0x1c138 = 115 °C (live.dts:563-566);
++                                 имя «CRIT» историческое — critical/hot в DT нет */
++#define T_MINFREQ  (T_CRIT - 5000L)   /* наша метка «мин-частота»: 110 °C = DT isolate-trip */
+ #define T_HYST      5000L     /* возврат −5 °C (DT hysteresis 0x1388 = 5000, live.dts:1211) */
++/* правдоподобие температуры (thermal-ctl2): только −20..150 °C участвует в ступенях */
++#define T_MIN_VALID (-20000L)
++#define T_MAX_VALID 150000L
+ 
+ /* регистры (tsens2xxx.c:15-72 = mainline tsens-v2.c:11-27) */
+ #define REG_CTRL      0x4       /* SROT: бит0 TSENS_EN, биты 3..18 маска сенсоров */
+@@ -106,13 +124,20 @@ typedef struct {
+     ULONG          GoodPolls;
+     BOOLEAN        Started, OneShot;
+     /* thermal-ctl */
+-    ULONG          ThermCtl;            /* 0 = только чтение; 1 = потолок в EPSS */
++    ULONG          ThermCtl;            /* 0 = только чтение; 1 = полная замена elishepss */
+     LONG           TmaxS, TmaxB;        /* максимумы кластеров за проход, милли°C */
+     BOOLEAN        TvalidS, TvalidB;
+     ULONG          Stage[3];            /* ступень домена 0..3: Silver, Gold, Prime */
+     PUCHAR         Epss[3];             /* окна EPSS (только при ThermCtl=1) */
+     ULONG          Base[3];             /* базовая ступень из elishepss\Parameters */
+     ULONG          Levels[3];           /* ступеней в LUT */
++    /* thermal-ctl2: удержание EPSS и защита от двух писателей */
++    ULONG          Tick;                /* счётчик тиков 1 с (TSENS/журнал — каждый 2-й) */
++    ULONG          UpPend[3];           /* подтверждение ступени вверх (2 прохода подряд) */
++    ULONG          LastWr[3];           /* прошлое НАШЕ значение PERF_STATE */
++    ULONGLONG      LastWrT[3];          /* момент прошлой нашей записи (KeQueryInterruptTime) */
++    ULONG          ThermOvr;            /* счётчик ThermOverrides: чужая запись в +0x320 */
++    BOOLEAN        EpssBlocked;         /* elishepss Start ≠ 4 — EPSS не трогаем */
+ } EXT, *PEXT;
+ 
+ DRIVER_INITIALIZE DriverEntry;
+@@ -132,17 +157,18 @@ static ULONG RegGetDword(const WCHAR *Name)   /* запрос DWORD из клю
+     return V;
+ }
+ 
+-/* базовые ступени elishepss (тот же источник конфигурации, что у elishepss.c:66-88) */
+-static ULONG RegGetDwordPath(const WCHAR *Path, const WCHAR *Name)
++/* базовые ступени elishepss (тот же источник конфигурации, что у elishepss.c:66-88);
++   Def — значение при отсутствии ключа (дефолты 16/13/12 — elishepss.c:30-32) */
++static ULONG RegGetDwordPath(const WCHAR *Path, const WCHAR *Name, ULONG Def)
+ {
+     RTL_QUERY_REGISTRY_TABLE Q[2];
+-    ULONG V = 0xFFFFFFFF, Def = 0xFFFFFFFF;
++    ULONG V = Def;
+     RtlZeroMemory(Q, sizeof(Q));
+     Q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
+     Q[0].Name = (PWSTR)Name; Q[0].EntryContext = &V;
+     Q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
+     Q[0].DefaultData = &Def; Q[0].DefaultLength = sizeof(ULONG);
+-    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, (PWSTR)Path, Q, NULL, NULL))) return 0xFFFFFFFF;
++    if (!NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, (PWSTR)Path, Q, NULL, NULL))) return Def;
+     return V;
+ }
+ 
+@@ -229,21 +255,41 @@ static VOID HwFree(PEXT E)
+ }
+ 
+ /* ---------------- опрос ---------------- */
++/* Целевая ступень по порогам входа (без гистерезиса). */
++static ULONG StageRaw(LONG T, LONG T1, LONG T2)
++{
++    if (T >= T_MINFREQ) return 3;
++    if (T >= T2) return 2;
++    if (T >= T1) return 1;
++    return 0;
++}
+ /* Ступень потолка по температуре с гистерезисом (возврат −T_HYST).
+-   0 = нет потолка, 1 = 2/3 базы, 2 = база/2, 3 = минимальная ступень LUT. */
+-static VOID StageUpdate(ULONG *St, LONG T, LONG T1, LONG T2)
++   0 = нет потолка, 1 = 2/3 базы, 2 = база/2, 3 = минимальная ступень LUT.
++   Вверх: ≥ T2 сразу — прыжок на нужную ступень (не по одной); T1..T2 — подтверждение
++   двумя проходами подряд (*Pend=1 на первом, применяем на втором). Вниз — по одной
++   ступени, только ниже порога−T_HYST (как в thermal-ctl). */
++static VOID StageUpdate(ULONG *St, ULONG *Pend, LONG T, LONG T1, LONG T2)
+ {
++    ULONG raw = StageRaw(T, T1, T2);
++    if (raw > *St) {
++        if (raw >= 2) {              /* быстрый нагрев: сразу на нужную ступень */
++            *St = raw;
++            *Pend = 0;
++        } else if (*Pend == 1) {     /* второй проход подряд — подтверждено */
++            *St = 1;
++            *Pend = 0;
++        } else {
++            *Pend = 1;               /* первый проход — ждём подтверждения */
++        }
++        return;
++    }
++    *Pend = 0;                       /* вверх не идём — цепочка подтверждения сброшена */
+     switch (*St) {
+-    case 0:
+-        if (T >= T1) *St = 1;
+-        break;
+     case 1:
+-        if (T >= T2) *St = 2;
+-        else if (T < T1 - T_HYST) *St = 0;
++        if (T < T1 - T_HYST) *St = 0;
+         break;
+     case 2:
+-        if (T >= T_MINFREQ) *St = 3;
+-        else if (T < T2 - T_HYST) *St = 1;
++        if (T < T2 - T_HYST) *St = 1;
+         break;
+     default:   /* 3: минимальная частота */
+         if (T < T_MINFREQ - T_HYST) *St = 2;
+@@ -260,9 +306,49 @@ static ULONG CapIndex(ULONG Stage, ULONG Base)
+     }
+ }
+ 
++/* Start службы elishepss: 4 = SERVICE_DISABLED — только тогда наш писатель единственный.
++   Нет ключа/не читается → не 4 → EPSS не трогаем (безопасный дефолт). */
++static ULONG EpssStartVal(void)
++{
++    static const WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\elishepss";
++    return RegGetDwordPath(path, L"Start", 0xFFFFFFFF);
++}
++
++/* Удержание EPSS при ThermCtl=1 (полная замена elishepss): min(база, потолок) в +0x320
++   каждую секунду БЕЗУСЛОВНОЙ записью (прошивка сбрасывает ступени при включении
++   кластеров — elishepss.c:6-8). Контроль двух писателей: Start elishepss ≠ 4 — не пишем;
++   перед записью читаем PERF_STATE, чужое значение при интервале <1 с с прошлой нашей
++   записи → ThermOverrides++. */
++static VOID EpssRewrite(PEXT E)
++{
++    int d;
++    ULONGLONG now;
++    if (!E->ThermCtl) return;
++    if (EpssStartVal() != ELISHEPSS_START_DISABLED) {
++        E->EpssBlocked = TRUE;      /* elishepss активен — +0x320 не наш */
++        return;
++    }
++    E->EpssBlocked = FALSE;
++    now = KeQueryInterruptTime();
++    for (d = 0; d < 3; d++) {
++        ULONG cap;
++        if (!E->Epss[d] || E->Base[d] == 0xFFFFFFFF || E->Levels[d] == 0) continue;
++        cap = CapIndex(E->Stage[d], E->Base[d]);   /* min(база, потолок) по построению */
++        if (cap >= E->Levels[d]) cap = E->Levels[d] - 1;
++        if (E->LastWrT[d] != 0) {
++            ULONG cur = EpssRd32(E->Epss[d], EPSS_PERF);
++            if (cur != E->LastWr[d] && (now - E->LastWrT[d]) < 10000000ull)   /* <1 с */
++                WriteDword(E->RdKey, L"ThermOverrides", ++E->ThermOvr);
++        }
++        EpssWr32(E->Epss[d], EPSS_PERF, cap);      /* безусловная перезапись */
++        E->LastWr[d] = cap;
++        E->LastWrT[d] = now;
++    }
++}
++
+ /* Один проход: DWORD на каждый включённый сенсор + ValidMask + Status (всё в Readings),
+-   максимумы кластеров → ступени → журнал ThermTmax/ThermCap/ThermState; при ThermCtl=1
+-   потолок в EPSS_PERF_STATE (минимум базовой ступени и потолка). Возвращает AnyValid. */
++   максимумы кластеров → ступени → журнал ThermTmax/ThermCap/ThermState/ThermOverrides.
++   Запись в EPSS — отдельно, каждый тик (EpssRewrite). Возвращает AnyValid. */
+ static BOOLEAN DoPoll(PEXT E)
+ {
+     ULONG t, ch, n, code, vm = 0;
+@@ -270,7 +356,6 @@ static BOOLEAN DoPoll(PEXT E)
+     LONG ts = -273000, tb = -273000, gmax;
+     ULONG gstate;
+     BOOLEAN vs = FALSE, vb = FALSE;
+-    int d;
+     for (t = 0; t < 2; t++) {
+         TCTRL *T = &E->Tc[t];
+         if (!T->Online) continue;
+@@ -290,6 +375,9 @@ static BOOLEAN DoPoll(PEXT E)
+             WriteDword(E->RdKey, kName[t][ch], (ULONG)milli);
+             if (Valid) {
+                 vm |= 1u << (ch + NCH * t); AnyValid = TRUE;
++                /* правдоподобие: в ступени/ThermTmax берём только −20..150 °C;
++                   сырые DWORD каналов и ValidMask — как есть (диагностика) */
++                if (milli < T_MIN_VALID || milli > T_MAX_VALID) continue;
+                 /* максимумы кластеров tsens0: silver cpu-0-0..3, big cpu-1-0..7 */
+                 if (t == 0 && (CLS_SILVER_MASK & (1u << ch))) {
+                     if (!vs || milli > ts) ts = milli;
+@@ -307,24 +395,13 @@ static BOOLEAN DoPoll(PEXT E)
+     E->TmaxS = ts; E->TmaxB = tb; E->TvalidS = vs; E->TvalidB = vb;
+ 
+     /* ступени: без валидной температуры состояние не меняем (нет данных о нагреве) */
+-    if (vs) StageUpdate(&E->Stage[0], ts, T1_SILVER, T2_SILVER);
++    if (vs) StageUpdate(&E->Stage[0], &E->UpPend[0], ts, T1_SILVER, T2_SILVER);
+     if (vb) {
+-        StageUpdate(&E->Stage[1], tb, T1_BIG, T2_BIG);
++        StageUpdate(&E->Stage[1], &E->UpPend[1], tb, T1_BIG, T2_BIG);
+         E->Stage[2] = E->Stage[1];   /* gold и prime греются одним кластером (DT cpu-1-*) */
+     }
+ 
+-    /* потолок в EPSS: единственный писатель +0x320 при ThermCtl=1 */
+-    if (E->ThermCtl) {
+-        for (d = 0; d < 3; d++) {
+-            ULONG cap;
+-            if (!E->Epss[d] || E->Base[d] == 0xFFFFFFFF || E->Levels[d] == 0) continue;
+-            cap = CapIndex(E->Stage[d], E->Base[d]);
+-            if (cap >= E->Levels[d]) cap = E->Levels[d] - 1;
+-            if (EpssRd32(E->Epss[d], EPSS_PERF) != cap) EpssWr32(E->Epss[d], EPSS_PERF, cap);
+-        }
+-    }
+-
+-    /* журнал раз за проход, без ZwFlushKey */
++    /* журнал раз за проход, без ZwFlushKey; EPSS пишет EpssRewrite (каждый тик) */
+     gmax = -273000;
+     if (vs && ts > gmax) gmax = ts;
+     if (vb && tb > gmax) gmax = tb;
+@@ -333,7 +410,11 @@ static BOOLEAN DoPoll(PEXT E)
+     if (E->Stage[2] > gstate) gstate = E->Stage[2];
+     WriteDword(E->RdKey, L"ThermTmax", (ULONG)gmax);
+     WriteDword(E->RdKey, L"ThermCap", gstate);
+-    WriteDword(E->RdKey, L"ThermState", E->Stage[0] | (E->Stage[1] << 4) | (E->Stage[2] << 8));
++    if (E->ThermCtl && E->EpssBlocked)
++        WriteDword(E->RdKey, L"ThermState", THERMSTATE_EPSS_ACTIVE);   /* elishepss активен */
++    else
++        WriteDword(E->RdKey, L"ThermState", E->Stage[0] | (E->Stage[1] << 4) | (E->Stage[2] << 8));
++    WriteDword(E->RdKey, L"ThermOverrides", E->ThermOvr);
+     return AnyValid;
+ }
+ 
+@@ -342,6 +423,13 @@ static VOID PollWork(PDEVICE_OBJECT Dev, PVOID Ctx)
+     PEXT E = (PEXT)Ctx;
+     UNREFERENCED_PARAMETER(Dev);
+     if (E->Started) {                                        /* остановлен — железо не трогаем */
++        if (E->ThermCtl) {
++            EpssRewrite(E);                                  /* удержание EPSS каждый тик (1 с) */
++            if (++E->Tick & 1) {                             /* TSENS/журнал — каждый 2-й тик */
++                InterlockedExchange(&E->WorkBusy, 0);
++                return;
++            }
++        }
+         if (DoPoll(E) && E->GoodPolls < 3 && ++E->GoodPolls == 3) GuardSet(0);
+     }
+     InterlockedExchange(&E->WorkBusy, 0);
+@@ -357,16 +445,17 @@ static VOID PollDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2)
+ 
+ /* ---------------- старт/стоп ---------------- */
+ /* EPSS (только при ThermCtl=1): три домена, базовые ступени — из elishepss\Parameters
+-   (тот же конфиг, что читает elishepss.c:66-88). Домен без включённого ENABLE или с
+-   базой 0xFFFFFFFF не трогаем (как elishepss.c:53,113). */
++   (тот же конфиг, что читает elishepss.c:66-88; нет ключа → дефолты 16/13/12,
++   elishepss.c:30-32). Домен без включённого ENABLE или с базой 0xFFFFFFFF не трогаем
++   (как elishepss.c:53,113); базу жмём к числу ступеней LUT (elishepss.c:117). */
+ static VOID EpssInit(PEXT E)
+ {
+     static const ULONGLONG phys[3] = { EPSS_PHYS0, EPSS_PHYS1, EPSS_PHYS2 };
+     static const WCHAR *const nm[3] = { L"Silver", L"Gold", L"Prime" };
++    static const ULONG def[3] = { 16, 13, 12 };   /* elishepss.c:30-32 */
+     static const WCHAR path[] = L"\\Registry\\Machine\\SYSTEM\\CurrentControlSet\\Services\\elishepss\\Parameters";
+     int d;
+     for (d = 0; d < 3; d++) {
+-        E->Base[d] = 0xFFFFFFFF;
+         E->Epss[d] = MapWinRw(phys[d]);
+         if (!E->Epss[d]) continue;
+         if ((EpssRd32(E->Epss[d], EPSS_ENABLE) & 1) == 0) {   /* домен не включён прошивкой */
+@@ -375,7 +464,7 @@ static VOID EpssInit(PEXT E)
+             continue;
+         }
+         E->Levels[d] = EpssLevels(E->Epss[d]);
+-        E->Base[d] = RegGetDwordPath(path, nm[d]);
++        E->Base[d] = RegGetDwordPath(path, nm[d], def[d]);
+         if (E->Base[d] != 0xFFFFFFFF && E->Levels[d] != 0 && E->Base[d] >= E->Levels[d])
+             E->Base[d] = E->Levels[d] - 1;
+     }
+@@ -431,6 +520,7 @@ static NTSTATUS Start(PEXT E)
+         return STATUS_SUCCESS;
+     }
+ 
++    if (E->ThermCtl) EpssRewrite(E);   /* первое удержание (как EpssApply в elishepss.c:119) */
+     DoPoll(E);
+     if (E->OneShot) {
+         /* «шаг 0»: один опрос, таймер не запускаем */
+@@ -439,8 +529,11 @@ static NTSTATUS Start(PEXT E)
+         return STATUS_SUCCESS;
+     }
+     E->Started = TRUE;
+-    Due.QuadPart = -10000000LL * POLL_SEC;
+-    KeSetTimerEx(&E->Timer, Due, POLL_SEC * 1000, &E->Dpc);
++    {
++        ULONG period = E->ThermCtl ? TICK_SEC : POLL_SEC;   /* удержание 1 с, TSENS 2 с */
++        Due.QuadPart = -10000000LL * period;
++        KeSetTimerEx(&E->Timer, Due, period * 1000, &E->Dpc);
++    }
+     return STATUS_SUCCESS;
+ }
+ static VOID Stop(PEXT E)
+diff --git "a/C:\\elish-pc\\work\\dev\\thermal-ctl\\src\\build.sh" "b/C:\\elish-pc\\work\\dev\\thermal-ctl2\\src\\build.sh"
+index dabd85c..b53c0dc 100644
+--- "a/C:\\elish-pc\\work\\dev\\thermal-ctl\\src\\build.sh"
++++ "b/C:\\elish-pc\\work\\dev\\thermal-ctl2\\src\\build.sh"
+@@ -15,6 +15,6 @@ clang --driver-mode=cl --target=aarch64-pc-windows-msvc /c /kernel /GS- /O2 /Zl
+   /I$W/Include/$V/km/crt /I$W/Include/$V/km /I$W/Include/$V/shared /I$S/Include/$V/shared \
+   /Fo$OUT/ elishtsens.c
+ lld-link /DRIVER /SUBSYSTEM:NATIVE,10.0 /TSAWARE:NO /ENTRY:DriverEntry /MACHINE:ARM64 /NODEFAULTLIB /RELEASE /OPT:REF \
+-  /MAP:$OUT/elishtsens.map /OUT:$OUT/elishtsens.unsigned.sys $OUT/elishtsens.obj \
++  /MAP:$OUT/elishtsens-tc2.map /OUT:$OUT/elishtsens-tc2.unsigned.sys $OUT/elishtsens.obj \
+   $W/Lib/$V/km/ARM64/ntoskrnl.lib $W/Lib/$V/km/ARM64/hal.lib
+-ls -la $OUT/elishtsens.unsigned.sys
++ls -la $OUT/elishtsens-tc2.unsigned.sys

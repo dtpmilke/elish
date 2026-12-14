@@ -1,0 +1,19 @@
+--- /mnt/c/elish-pc/work/tasks/soid-fix-20261112/AcpiTableUpdate.c.orig	2026-11-12 16:10:57.325743000 +0400
++++ /home/localuser/Mu-Silicium/Silicon/Qualcomm/KonaPkg/Library/AcpiTableUpdateLib/AcpiTableUpdate.c	2026-11-12 16:48:29.581096989 +0400
+@@ -61,8 +61,14 @@
+ 
+   mChipInfoProtocol->GetChipId       (mChipInfoProtocol, (EFIChipInfoIdType *)&SOID);
+   mChipInfoProtocol->GetChipVersion  (mChipInfoProtocol, &SIDV);
+-  mChipInfoProtocol->GetChipFamily   (mChipInfoProtocol, (EFIChipInfoFamilyType *)&SDFE);
+-  mChipInfoProtocol->GetModemSupport (mChipInfoProtocol, (EFIChipInfoModemType *)&SIDM);
++  // elish: протокол пишет в выходные параметры по 4 байта (enum), а SDFE/SIDM — UINT16 на стеке рядом с SOID:
++  // запись 4 байт затирала младшие 16 бит SOID (0x164 -> 0). Читаем через UINT32.
++  UINT32 SdfeTmp = 0;
++  UINT32 SidmTmp = 0;
++  mChipInfoProtocol->GetChipFamily   (mChipInfoProtocol, (EFIChipInfoFamilyType *)&SdfeTmp);
++  SDFE = (UINT16)SdfeTmp;
++  mChipInfoProtocol->GetModemSupport (mChipInfoProtocol, (EFIChipInfoModemType *)&SidmTmp);
++  SIDM = (UINT16)SidmTmp;
+   mChipInfoProtocol->GetSerialNumber (mChipInfoProtocol, (EFIChipInfoSerialNumType *)&SOSN1);
+   mChipInfoProtocol->GetQFPROMChipId (mChipInfoProtocol, (EFIChipInfoQFPROMChipIdType *)&SOSN2);
+   mChipInfoProtocol->GetChipIdString (mChipInfoProtocol, SIDS, EFICHIPINFO_MAX_ID_LENGTH);

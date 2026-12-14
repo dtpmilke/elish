@@ -1,0 +1,48 @@
+; elishnt r8: read-only observer of unexported ntoskrnl PPM/PDC/deep-sleep
+; globals and of the loaded qcpep8250.sys PEP context on Xiaomi Pad 5 Pro
+; (elish), Windows ARM64 26100.4343 / 26100.4349 (UBR 0x10F7 / 0x10FD).
+; WDM, root-enumerated ROOT\ELISHNT, demand-start.
+; Signing/catalog is done by the coordinator; without a signed catalog use
+; elishnt_system.cmd (registry install) as described in INSTALL.md.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Prov%
+DriverVer   = 11/07/2026,8.0.0.0
+CatalogFile = elishnt.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Prov% = Std,NTarm64
+
+[Std.NTarm64]
+%Desc% = elishnt, ROOT\ELISHNT
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Desc%
+
+[SourceDisksFiles]
+elishnt.sys = 1
+
+[elishnt.NT]
+CopyFiles = elishnt.Copy
+
+[elishnt.Copy]
+elishnt.sys
+
+[elishnt.NT.Services]
+AddService = elishnt,0x00000002,elishnt.Svc
+
+[elishnt.Svc]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\elishnt.sys
+
+[Strings]
+Prov = "elish"
+Desc = "elish PPM/deep-sleep/qcpep observer (read-only, no kd)"

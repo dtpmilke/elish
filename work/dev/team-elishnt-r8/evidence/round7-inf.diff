@@ -1,0 +1,29 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\elishnt\\elishnt.inf" "b/C:\\elish-pc\\work\\dev\\elishnt-r7\\elishnt.inf"
+index 670433b..f931a79 100644
+--- "a/C:\\elish-pc\\work\\dev\\elishnt\\elishnt.inf"
++++ "b/C:\\elish-pc\\work\\dev\\elishnt-r7\\elishnt.inf"
+@@ -1,6 +1,6 @@
+-; elishnt: read-only observer of unexported ntoskrnl PPM/PDC/deep-sleep
+-; globals on Xiaomi Pad 5 Pro (elish), Windows ARM64 26100.4343 / 26100.4349
+-; (UBR 0x10F7 / 0x10FD).
++; elishnt r7: read-only observer of unexported ntoskrnl PPM/PDC/deep-sleep
++; globals and of the loaded qcpep8250.sys PEP context on Xiaomi Pad 5 Pro
++; (elish), Windows ARM64 26100.4343 / 26100.4349 (UBR 0x10F7 / 0x10FD).
+ ; WDM, root-enumerated ROOT\ELISHNT, demand-start.
+ ; Signing/catalog is done by the coordinator; without a signed catalog use
+ ; elishnt_system.cmd (registry install) as described in INSTALL.md.
+@@ -9,7 +9,7 @@ Signature   = "$WINDOWS NT$"
+ Class       = System
+ ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+ Provider    = %Prov%
+-DriverVer   = 11/06/2026,1.0.0.0
++DriverVer   = 11/07/2026,7.0.0.0
+ CatalogFile = elishnt.cat
+ PnpLockDown = 1
+ 
+@@ -45,4 +45,4 @@ ServiceBinary = %13%\elishnt.sys
+ 
+ [Strings]
+ Prov = "elish"
+-Desc = "elish PPM/deep-sleep observer (read-only, no kd)"
++Desc = "elish PPM/deep-sleep/qcpep observer (read-only, no kd)"

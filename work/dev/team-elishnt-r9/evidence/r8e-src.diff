@@ -1,0 +1,694 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\elishnt-r7\\src\\elishnt.c" "b/src\\elishnt.c"
+index 756e0ab..080efb8 100644
+--- "a/C:\\elish-pc\\work\\dev\\elishnt-r7\\src\\elishnt.c"
++++ "b/src\\elishnt.c"
+@@ -51,25 +51,29 @@
+  *     "# elishnt sleeptick read fail" line is buffered in memory and no
+  *     further reads are attempted until the display turns on again.  A
+  *     display change is sampled immediately and, after the display turns on,
+- *     once more 2 s later; the first sample on display-on drains the whole
+- *     buffered journal to disk.  Epoch events are sampled as they arrive.
++ *     once more 2 s later; after display-on all journal writes are deferred
++ *     until +3 s, then one UnifiedFlush drains the whole buffered journal
++ *     (records and deferred text first, then the Q= lines).  No epoch
++ *     callback is registered in r8e, so no epoch event records are produced.
+  *     The periodic flush interval is 30 s while the display is off (5 s
+  *     while it is on), but it performs no I/O while the display is off.
+  *   - The oldest unflushed records (at most Parameters\LogLines per ordinary
+  *     flush, default 64) are appended to \SystemRoot\elishnt.log with
+- *     ZwWriteFile at PASSIVE_LEVEL; a display-on drain or Stop keeps writing
+- *     batches until the ring is empty.  The file is opened with
++ *     ZwWriteFile at PASSIVE_LEVEL; the +3 s wake UnifiedFlush or Stop keeps
++ *     writing batches until the ring is empty.  The file is opened with
+  *     FILE_WRITE_THROUGH; event writes (display / epoch / start / stop /
+  *     errors) additionally call ZwFlushBuffersFile.  Periodic ticks rely on
+  *     FILE_WRITE_THROUGH and do not force an extra cache flush.  Records
+  *     overwritten in the ring before they reach the file are reported by
+  *     "# ring overflow: dropped N oldest records" at the start of the next
+  *     block.
+- *   - PoRegisterPowerSettingCallback on GUID_CONSOLE_DISPLAY_STATE (always) and
+- *     on GUID_LOW_POWER_EPOCH (the GUID itself is read from ntoskrnl .rdata at
+- *     RVA 0x147C0, so no invented GUID). A callback only signals the system
+- *     thread; the thread takes a fresh sample and writes an event record with
+- *     the same fields.
++ *   - PoRegisterPowerSettingCallback on GUID_CONSOLE_DISPLAY_STATE only, once,
++ *     from Start; a callback only signals the system thread, which takes a
++ *     fresh sample and writes an event record.  GUID_LOW_POWER_EPOCH is read
++ *     from ntoskrnl .rdata at RVA 0x147C0 only after the UBR/version gate and
++ *     is used solely for the journal header epoch_guid= field; no epoch
++ *     callback is registered (r8e deviation: callbacks may only be registered
++ *     from Start, which must not read the gated epoch GUID).
+  *
+  * Safety
+  * ------
+@@ -161,8 +165,8 @@
+ #define QCPEP_CTX_MODE_COUNT            0x00000620UL  /* ULONG */
+ #define QCPEP_SOBJ_RVA                  0x001C8AD0UL  /* sleep-set object (&DAT_1401c8ad0), NOT ctx */
+ #define QCPEP_SOBJ_BYTES                0x000000A8UL  /* through +0xA0 + 8 */
+-#define QCPEP_CTX_SLEEP_COUNT           0x00000098UL  /* ULONG, relative to QCPEP_SOBJ_RVA */
+-#define QCPEP_CTX_SLEEP_ARRAY           0x000000A0UL  /* ptr -> 0x158 records */
++#define QCPEP_SOBJ_SLEEP_COUNT          0x00000098UL  /* ULONG, relative to QCPEP_SOBJ_RVA */
++#define QCPEP_SOBJ_SLEEP_ARRAY          0x000000A0UL  /* ptr -> 0x158 records */
+ #define QCPEP_SLEEP_STRIDE              0x00000158UL
+ #define QCPEP_SLEEP_DESC_OFF            0x00000038UL
+ #define QCPEP_SLEEP_DESC_SIZE           0x00000028UL
+@@ -278,6 +282,9 @@ static const ULONG gAllowedUbr[] = { 4343UL, 4349UL };
+    the screen may already be off; poll no faster than this. */
+ #define DISPLAY_UNKNOWN_WAIT_100NS      (5LL * 10000000LL)
+ #define POST_ON_SAMPLE_100NS            (2LL * 10000000LL)
++/* r8e STEP3: after display-on the whole wake journal write is deferred until
++   this deadline; one UnifiedFlush then drains records and Q= lines. */
++#define WAKE_FLUSH_DELAY_100NS          (3LL * 10000000LL)
+ 
+ #define KERNEL_VA_MIN                   0xFFFF800000000000ULL
+ 
+@@ -417,6 +424,7 @@ typedef struct _EXT {
+     ULONG IntervalMs;
+     ULONG LogLines;
+     ULONG SleepFlush;              /* Parameters\SleepFlush == 1: old on-disk sleep log */
++    ULONG ParamGuard;              /* Parameters\Guard, read by Start, used in thread */
+ 
+     ULONG64 NtBase;
+     ULONG NtSize;
+@@ -465,6 +473,10 @@ typedef struct _EXT {
+     BOOLEAN PostOnPending;         /* need a +2 s sample after display on */
+     LARGE_INTEGER PostOnAt;        /* absolute KeQuerySystemTime deadline */
+     BOOLEAN SleepReadFailed;       /* sleeptick read failed: no reads this sleep */
++    BOOLEAN WakeFlushPending;      /* display-on flush deferred to WakeFlushAt */
++    LARGE_INTEGER WakeFlushAt;     /* absolute KeQuerySystemTime deadline */
++    BOOLEAN UbrUnavailableLogged;  /* one-line "# ubr-unavailable" written */
++    BOOLEAN DisplayCbFailed;       /* display callback registration failed */
+ 
+     PVOID DisplayHandle;
+     PVOID EpochHandle;
+@@ -1301,11 +1313,11 @@ static ULONG QcpepBuildLine(PEXT E, const LARGE_INTEGER *Now,
+            to the object returned by FUN_140035338 = &DAT_1401c8ad0
+            (qcpep8250.c:19921, used by 0x30B10), NOT to ctx 0x1C7780. */
+         ArrOk = RvaInImage((PVOID)E->QcpepBase, QCPEP_SOBJ_RVA, QCPEP_SOBJ_BYTES) &&
+-                SafeRead64(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_CTX_SLEEP_ARRAY, &SleepArr) &&
++                SafeRead64(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_SOBJ_SLEEP_ARRAY, &SleepArr) &&
+                 SleepArr && IsKernelVa(SleepArr) && (SleepArr & 7) == 0 &&
+                 MmIsAddressValid((PVOID)SleepArr);
+         if (!RvaInImage((PVOID)E->QcpepBase, QCPEP_SOBJ_RVA, QCPEP_SOBJ_BYTES) ||
+-            !SafeRead32(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_CTX_SLEEP_COUNT, &Sn)) {
++            !SafeRead32(E->QcpepBase + QCPEP_SOBJ_RVA + QCPEP_SOBJ_SLEEP_COUNT, &Sn)) {
+             SbStr(&B, " sl=na");
+             ++Bad;
+         } else {
+@@ -1454,6 +1466,7 @@ static VOID QFlush(PEXT E, BOOLEAN DrainAll)
+     ULONG64 First, Lost, S, LastGood;
+ 
+     if (!E->QRing || !E->LogBuf) return;
++    if (E->WakeFlushPending && !E->Stopping) return;
+     if (SleepIoSuppressed(E)) return;
+ 
+     for (;;) {
+@@ -1956,9 +1969,10 @@ static BOOLEAN LogWrite(PEXT E, const char *Text, ULONG Len, BOOLEAN Flush)
+ 
+     if (!Text || Len == 0) return FALSE;
+ 
+-    /* Never touch the file system while the display is off: buffer the text
+-       in memory and let the next allowed flush write it. */
+-    if (SleepIoSuppressed(E)) {
++    /* Never touch the file system while the display is off or while a wake
++       flush is deferred: buffer the text in memory and let the next allowed
++       flush write it. */
++    if (SleepIoSuppressed(E) || (E->WakeFlushPending && !E->Stopping)) {
+         DeferAppend(E, Text, Len);
+         return FALSE;
+     }
+@@ -2131,6 +2145,7 @@ static VOID FlushLogEx(PEXT E, BOOLEAN Flush, BOOLEAN DrainAll)
+     ULONG64 Head, First, S, LastGood, Lost, Batch, Pending;
+ 
+     if (!E->LogBuf) return;
++    if (E->WakeFlushPending && !E->Stopping) return;
+     /* No file-system access while the display is off, unless the old
+        behaviour was requested (SleepFlush=1) or this is the Stop flush. */
+     if (SleepIoSuppressed(E)) return;
+@@ -2197,6 +2212,18 @@ static VOID FlushLog(PEXT E, BOOLEAN Flush)
+     FlushLogEx(E, Flush, FALSE);
+ }
+ 
++/* r8e STEP3: one deferred wake flush.  Every journal/disk write for a
++   display-on wake is postponed until WakeFlushAt (display on + 3 s); this
++   drains the deferred diagnostic text and the records first, then the Q=
++   lines.  Runs only from the worker thread, only after the deadline; it
++   clears the gate before flushing so the file paths proceed. */
++static VOID UnifiedFlush(PEXT E)
++{
++    E->WakeFlushPending = FALSE;
++    FlushLogEx(E, TRUE, TRUE);
++    QFlush(E, TRUE);
++}
++
+ /* ------------------------------------------------------------------ */
+ /* power setting callbacks                                             */
+ /* ------------------------------------------------------------------ */
+@@ -2219,22 +2246,10 @@ static NTSTATUS DisplayCallback(LPCGUID SettingGuid, PVOID Value,
+     return STATUS_SUCCESS;
+ }
+ 
+-static NTSTATUS EpochCallback(LPCGUID SettingGuid, PVOID Value,
+-                              ULONG ValueLength, PVOID Context)
+-{
+-    PEXT E = (PEXT)Context;
+-    ULONG V = 0;
+-
+-    UNREFERENCED_PARAMETER(SettingGuid);
+-    if (!E) return STATUS_SUCCESS;
+-    if (Value && ValueLength >= sizeof(ULONG)) {
+-        RtlCopyMemory(&V, Value, sizeof(V));
+-        E->EpochValue = (LONG)V;
+-        InterlockedIncrement(&E->PendingEpoch);
+-        KeSetEvent(&E->WakeEvent, IO_NO_INCREMENT, FALSE);
+-    }
+-    return STATUS_SUCCESS;
+-}
++/* r8e: the epoch power callback is intentionally NOT registered.  Its GUID is
++   a gated ntoskrnl .rdata read (ReadEpochGuid), and callbacks may only be
++   registered from Start, before the version gate has run.  The epoch_guid=
++   header field and SRC_EPOCH record path are kept for journal compatibility. */
+ 
+ /* ------------------------------------------------------------------ */
+ /* system thread                                                       */
+@@ -2332,9 +2347,98 @@ static BOOLEAN ReadOrLog(PEXT E, PVALUES V, const LARGE_INTEGER *Now)
+     return FALSE;
+ }
+ 
++/* r8e: run by the worker thread after the UBR/version gate passes.  Defined
++   after UbrAllowed(); declared here for ThreadProc. */
++static BOOLEAN UbrAllowed(ULONG Ubr);
++static NTSTATUS PerformInitialization(PEXT E);
++
+ static VOID ThreadProc(PVOID Context)
+ {
+     PEXT E = (PEXT)Context;
++    BOOLEAN InitDone = FALSE;
++    BOOLEAN SawMismatch = FALSE;
++    ULONG Attempts = 0;
++
++    /* r8e: the UBR read and the whole version gate live here, not in Start.
++       Every wait is interruptible by StopEvent and there is no
++       KeDelayExecutionThread.  Nothing is read before the gate passes. */
++    while (!InitDone) {
++        PVOID Obj[1];
++        KWAIT_BLOCK Wb[1];
++        LARGE_INTEGER T;
++        NTSTATUS Wst;
++        NTSTATUS Ust;
++        SB B;
++
++        Obj[0] = &E->StopEvent;
++        T.QuadPart = -50000000LL;              /* 5 s, interruptible by Stop */
++        Wst = KeWaitForMultipleObjects(1, Obj, WaitAny, Executive, KernelMode,
++                                       FALSE, &T, Wb);
++        if (Wst == STATUS_WAIT_0) goto ThreadExit;   /* Stop: no reads */
++        ++Attempts;
++
++        Ust = ReadUbr(&E->Ubr);
++        if (NT_SUCCESS(Ust) && E->Build == EXPECTED_BUILD &&
++            UbrAllowed(E->Ubr)) {
++            InitDone = TRUE;
++        } else if (NT_SUCCESS(Ust)) {
++            /* Per spec a version mismatch is not terminal by itself: remember
++               it, keep retrying, and decide after the full 120 x 5 s window. */
++            SawMismatch = TRUE;
++        }
++
++        if (!InitDone) {
++            if (Attempts >= 120) {
++                /* Terminal right after the 120th failed attempt (no extra
++                   wait): exactly one line, once, then no reads at all. */
++                if (!E->UbrUnavailableLogged) {
++                    if (E->LogBuf) {
++                        SbInit(&B, E->LogBuf, E->LogBufSize);
++                        if (SawMismatch) {
++                            /* r7 text, verbatim. */
++                            SbStr(&B, "# elishnt version mismatch: build=");
++                            SbU64(&B, E->Build);
++                            SbStr(&B, " ubr=");
++                            SbU64(&B, E->Ubr);
++                            SbStr(&B, " (0x");
++                            SbHex(&B, E->Ubr, 8);
++                            SbStr(&B, ") expected=");
++                            SbU64(&B, EXPECTED_BUILD);
++                            SbStr(&B, ".4343|");
++                            SbU64(&B, EXPECTED_BUILD);
++                            SbStr(&B, ".4349; no reads\n");
++                        } else {
++                            SbStr(&B, "# elishnt ubr-unavailable: build=");
++                            SbU64(&B, E->Build);
++                            SbStr(&B, " ubr=");
++                            SbU64(&B, E->Ubr);
++                            SbStr(&B, " (0x");
++                            SbHex(&B, E->Ubr, 8);
++                            SbStr(&B, ") no reads\n");
++                        }
++                        LogWrite(E, B.Buf, B.Len, TRUE);
++                    }
++                    E->UbrUnavailableLogged = TRUE;
++                }
++                KeWaitForSingleObject(&E->StopEvent, Executive, KernelMode,
++                                      FALSE, NULL);
++                goto ThreadExit;
++            }
++            continue;
++        }
++
++        Wst = PerformInitialization(E);
++        if (!NT_SUCCESS(Wst)) {
++            /* PerformInitialization already wrote the reason.  Never read
++               further, never free resources and never terminate here:
++               Stop() owns the cleanup. */
++            KeWaitForSingleObject(&E->StopEvent, Executive, KernelMode,
++                                  FALSE, NULL);
++            goto ThreadExit;
++        }
++        if (E->DisplayCbFailed)
++            LogString(E, "# elishnt display callback registration failed");
++    }
+ 
+     for (;;) {
+         KWAIT_BLOCK Wb[2];
+@@ -2375,6 +2479,14 @@ static VOID ThreadProc(PVOID Context)
+             Rem = E->PostOnAt.QuadPart - Clock.QuadPart;
+             if (Rem < Wait100ns) Wait100ns = Rem;
+         }
++        /* A deferred wake flush shortens the wait to its deadline as well. */
++        if (!DisplayOff && E->WakeFlushPending) {
++            LARGE_INTEGER Clock;
++            LONGLONG Rem;
++            KeQuerySystemTime(&Clock);
++            Rem = E->WakeFlushAt.QuadPart - Clock.QuadPart;
++            if (Rem < Wait100ns) Wait100ns = Rem;
++        }
+         if (Wait100ns < 10000LL) Wait100ns = 10000LL;   /* never busy-spin */
+         Timeout.QuadPart = -Wait100ns;
+ 
+@@ -2415,13 +2527,16 @@ static VOID ThreadProc(PVOID Context)
+                 E->PostOnPending = TRUE;
+                 /* New wake period: allow one sleep-tick attempt again. */
+                 E->SleepReadFailed = FALSE;
+-                /* Display is on: write everything buffered during sleep
+-                   right after this first sample. */
+-                FlushLogEx(E, TRUE, TRUE);
+-                /* Drain the Q= lines buffered during sleep as well. */
+-                QFlush(E, TRUE);
++                /* r8e STEP3: defer every journal/disk write of this wake
++                   (records, deferred diagnostics and Q= lines) until the
++                   +3 s deadline; one UnifiedFlush then drains it all. */
++                E->WakeFlushAt.QuadPart = Now.QuadPart +
++                                          WAKE_FLUSH_DELAY_100NS;
++                E->WakeFlushPending = TRUE;
+             } else {
+                 E->PostOnPending = FALSE;
++                E->WakeFlushPending = FALSE;
++                E->WakeFlushAt.QuadPart = 0;
+                 /* Suppressed while the display is off (no-op unless
+                    SleepFlush=1). */
+                 FlushLog(E, TRUE);
+@@ -2433,8 +2548,10 @@ static VOID ThreadProc(PVOID Context)
+         if (DidEpoch) {
+             AppendRecord(E, &V, SRC_EPOCH, (ULONG)E->EpochValue,
+                          0, &Now, &Qpc);
+-            FlushLog(E, TRUE);
+-            E->LastFlush = Now;
++            if (!E->WakeFlushPending) {
++                FlushLog(E, TRUE);
++                E->LastFlush = Now;
++            }
+         }
+ 
+         /* Display off, plain timeout: one read-only sample, appended to the
+@@ -2484,8 +2601,10 @@ static VOID ThreadProc(PVOID Context)
+             E->HavePrev = TRUE;
+             E->PostOnPending = FALSE;
+             DidPostOn = TRUE;
+-            FlushLog(E, TRUE);
+-            E->LastFlush = Now;
++            if (!E->WakeFlushPending) {
++                FlushLog(E, TRUE);
++                E->LastFlush = Now;
++            }
+         }
+ 
+         /* Regular polling only while the display is on (or before the first
+@@ -2506,7 +2625,14 @@ static VOID ThreadProc(PVOID Context)
+            is buffered, so no I/O and no extra wakeups are added. */
+         QcpepTick(E, &Now, FALSE);
+ 
+-        if (!SleepIoSuppressed(E)) {
++        /* r8e STEP3: the single deferred wake flush, only after its deadline
++           (deferred text + records first, then the Q= lines). */
++        if (E->WakeFlushPending && Now.QuadPart >= E->WakeFlushAt.QuadPart) {
++            UnifiedFlush(E);
++            E->LastFlush = Now;
++        }
++
++        if (!SleepIoSuppressed(E) && !E->WakeFlushPending) {
+             LONGLONG Period = DisplayOff ? FLUSH_PERIOD_OFF_100NS
+                                          : FLUSH_PERIOD_ON_100NS;
+             if (Now.QuadPart - E->LastFlush.QuadPart >= Period) {
+@@ -2516,6 +2642,7 @@ static VOID ThreadProc(PVOID Context)
+         }
+     }
+ 
++ThreadExit:
+     /* Drain whatever is left before the thread exits; suppressed while the
+        display is off unless Stop is already in progress. */
+     FlushLogEx(E, TRUE, TRUE);
+@@ -2709,9 +2836,9 @@ static VOID LogStartHeader(PEXT E)
+ 
+     if (!E->LogBuf) return;
+     SbInit(&B, E->LogBuf, E->LogBufSize);
+-    SbStr(&B, "# elishnt start ver=r7 build=");
++    SbStr(&B, "# elishnt start build=");
+     SbU64(&B, E->Build);
+-    SbStr(&B, " ubr=");
++    SbStr(&B, " ver=r8 ubr=");
+     SbU64(&B, E->Ubr);
+     SbStr(&B, " ubr_hex=0x");
+     SbHex(&B, E->Ubr, 8);
+@@ -2808,15 +2935,17 @@ static BOOLEAN UbrAllowed(ULONG Ubr)
+     return FALSE;
+ }
+ 
+-static NTSTATUS Start(PEXT E)
++/* r8e: every kernel-memory read and the first-cycle journal happen here, in
++   the worker thread, AFTER the UBR/version gate in ThreadProc.  Start() stays
++   non-blocking.  This function must NOT call KeInitializeEvent,
++   PoRegisterPowerSettingCallback, ReadUbr or KeDelayExecutionThread, and must
++   NOT call ReleaseResources on any error path: it only logs the reason and
++   returns; Stop() frees the resources later. */
++static NTSTATUS PerformInitialization(PEXT E)
+ {
+     NTSTATUS St;
+-    ULONG Guard = 1, Interval = DEFAULT_INTERVAL_MS, Lines = LOG_DEFAULT_LINES;
+-    ULONG SleepFlush = 0;
+     ULONG64 Base1 = 0, Base2;
+     ULONG Size = 0, TimeStamp = 0;
+-    ULONG Build = 0, Ubr = 0xFFFFFFFFUL;
+-    RTL_OSVERSIONINFOW Vi;
+     VALUES V;
+     ULONG FailId = 0;
+     ULONG64 FailAddr = 0;
+@@ -2824,101 +2953,8 @@ static NTSTATUS Start(PEXT E)
+     ULONG BadRva = 0;
+     const char *BadName = NULL;
+ 
+-    if (E->Started) return STATUS_SUCCESS;
+-
+-    E->WriteSeq = 0;
+-    E->FlushedSeq = 0;
+-    E->HavePrev = FALSE;
+-    E->OptDisabled = 0;
+-    E->OptLogged = 0;
+-    E->OptFailNew = 0;
+-    RtlZeroMemory(E->OptAddr, sizeof(E->OptAddr));
+-    E->StaticTried = FALSE;
+-    E->StaticN = 0;
+-    RtlZeroMemory(E->Static, sizeof(E->Static));
+-    E->GuardArmed = FALSE;
+-    E->FirstCycleOk = FALSE;
+-    E->ImageOk = FALSE;
+-    E->HaveEpochGuid = FALSE;
+-    E->PendingDisplay = 0;
+-    E->PendingEpoch = 0;
+-    E->DisplayValue = 0;
+-    E->DisplayKnown = FALSE;
+-    E->EpochValue = 0;
+-    E->PostOnPending = FALSE;
+-    E->PostOnAt.QuadPart = 0;
+-    E->SleepReadFailed = FALSE;
+-    E->Stopping = FALSE;
+-    E->SleepFlush = FALSE;
+-    E->DeferLen = 0;
+-    E->DeferBuf[0] = 0;
+-    E->QcpepTried = FALSE;
+-    E->QcpepFound = FALSE;
+-    E->QcpepReason = QREASON_NONE;
+-    E->QcpepBase = 0;
+-    E->QcpepSize = 0;
+-    E->QcpepTimeStamp = 0;
+-    E->QcpepRetryAt.QuadPart = 0;
+-    E->QcpepLastLog.QuadPart = 0;
+-    E->QWriteSeq = 0;
+-    E->QFlushedSeq = 0;
+-
+-    St = AllocResources(E);
+-    if (!NT_SUCCESS(St)) return St;
+-
+-    St = OpenParams(E, &Guard, &Interval, &Lines, &SleepFlush);
+-    if (!NT_SUCCESS(St)) {
+-        SB B;
+-        if (E->LogBuf) {
+-            SbInit(&B, E->LogBuf, E->LogBufSize);
+-            SbStr(&B, "# elishnt cannot open Parameters (0x");
+-            SbHex(&B, (ULONG)St, 8);
+-            SbStr(&B, "), no reads\n");
+-            LogWrite(E, B.Buf, B.Len, TRUE);
+-        }
+-        ReleaseResources(E);
+-        return St;
+-    }
+-    E->IntervalMs = Interval;
+-    E->LogLines = Lines;
+-    /* Literal parameter contract: exactly 1 restores the old on-disk sleep
+-       log; the default 0 (and any other value) keeps sleep I/O suppressed. */
+-    E->SleepFlush = (SleepFlush == 1) ? TRUE : FALSE;
+-
+-    /* ---- version gate: no kernel-memory reads before this passes ---- */
+-    RtlZeroMemory(&Vi, sizeof(Vi));
+-    Vi.dwOSVersionInfoSize = sizeof(Vi);
+-    St = RtlGetVersion(&Vi);
+-    if (NT_SUCCESS(St)) Build = Vi.dwBuildNumber;
+-    {
+-        NTSTATUS Ust = ReadUbr(&Ubr);
+-        if (!NT_SUCCESS(Ust)) Ubr = 0xFFFFFFFFUL;
+-    }
+-    E->Build = Build;
+-    E->Ubr = Ubr;
+-    if (!NT_SUCCESS(St) || Build != EXPECTED_BUILD || !UbrAllowed(Ubr)) {
+-        SB B;
+-        if (E->LogBuf) {
+-            SbInit(&B, E->LogBuf, E->LogBufSize);
+-            SbStr(&B, "# elishnt version mismatch: build=");
+-            SbU64(&B, Build);
+-            SbStr(&B, " ubr=");
+-            SbU64(&B, Ubr);
+-            SbStr(&B, " (0x");
+-            SbHex(&B, Ubr, 8);
+-            SbStr(&B, ") expected=");
+-            SbU64(&B, EXPECTED_BUILD);
+-            SbStr(&B, ".4343|");
+-            SbU64(&B, EXPECTED_BUILD);
+-            SbStr(&B, ".4349; no reads\n");
+-            LogWrite(E, B.Buf, B.Len, TRUE);
+-        }
+-        ReleaseResources(E);
+-        return STATUS_REVISION_MISMATCH;
+-    }
+-
+     /* ---- Guard: nonzero means "the previous first cycle died" ---- */
+-    if (Guard != 0) {
++    if (E->ParamGuard != 0) {
+         SB B;
+         if (E->LogBuf) {
+             SbInit(&B, E->LogBuf, E->LogBufSize);
+@@ -2926,7 +2962,6 @@ static NTSTATUS Start(PEXT E)
+                       "(set Parameters\\Guard=0 to arm one cycle)\n");
+             LogWrite(E, B.Buf, B.Len, TRUE);
+         }
+-        ReleaseResources(E);
+         return STATUS_DEVICE_CONFIGURATION_ERROR;
+     }
+ 
+@@ -2935,7 +2970,6 @@ static NTSTATUS Start(PEXT E)
+     if (NT_SUCCESS(St)) St = ZwFlushKey(E->ParamsKey);
+     if (!NT_SUCCESS(St)) {
+         LogString(E, "# elishnt cannot arm Guard=1, no reads");
+-        ReleaseResources(E);
+         return STATUS_DEVICE_CONFIGURATION_ERROR;
+     }
+     E->GuardArmed = TRUE;
+@@ -2952,14 +2986,12 @@ static NTSTATUS Start(PEXT E)
+         } else {
+             LogString(E, "# elishnt cannot locate ntoskrnl, no reads "
+                          "(Guard stays 1)");
+-            ReleaseResources(E);
+             return STATUS_NOT_FOUND;
+         }
+     }
+     if (!Base1 || !ValidateImage((PVOID)Base1, &Size, &TimeStamp)) {
+         LogString(E, "# elishnt ntoskrnl PE validation failed, no reads "
+                      "(Guard stays 1)");
+-        ReleaseResources(E);
+         return STATUS_INVALID_IMAGE_FORMAT;
+     }
+     E->NtBase = Base1;
+@@ -2980,7 +3012,6 @@ static NTSTATUS Start(PEXT E)
+             SbStr(&B, " (Guard stays 1)\n");
+             LogWrite(E, B.Buf, B.Len, TRUE);
+         }
+-        ReleaseResources(E);
+         return STATUS_INVALID_IMAGE_FORMAT;
+     }
+     E->ImageOk = TRUE;
+@@ -2993,7 +3024,6 @@ static NTSTATUS Start(PEXT E)
+     if (!ReadValues(E, &V, &FailId, &FailAddr)) {
+         LogReadError(E, FailId, FailAddr, &Now);
+         LogString(E, "# elishnt first cycle failed, Guard stays 1");
+-        ReleaseResources(E);
+         return STATUS_IO_DEVICE_ERROR;
+     }
+     AppendRecord(E, &V, SRC_START, 0, 0xFFFFFFFFUL, &Now, &Qpc);
+@@ -3028,30 +3058,126 @@ static NTSTATUS Start(PEXT E)
+     QcpepTick(E, &Now, TRUE);
+     E->LastFlush = Now;
+ 
+-    KeInitializeEvent(&E->StopEvent, NotificationEvent, FALSE);
+-    KeInitializeEvent(&E->WakeEvent, NotificationEvent, FALSE);
+-    St = StartThread(E);
++    return STATUS_SUCCESS;
++}
++
++/* r8e: Start() is non-blocking.  It owns only the non-blocking setup: state
++   reset, buffers/key, parameters, RtlGetVersion->Build, the events and the
++   display power callback (initialized/registered exactly once, here), then the
++   worker thread.  The UBR read, the version gate, every kernel read and the
++   first cycle run in ThreadProc/PerformInitialization, so Start never waits,
++   never reads the UBR and never returns STATUS_REVISION_MISMATCH. */
++static NTSTATUS Start(PEXT E)
++{
++    NTSTATUS St;
++    ULONG Guard = 1, Interval = DEFAULT_INTERVAL_MS, Lines = LOG_DEFAULT_LINES;
++    ULONG SleepFlush = 0;
++    ULONG Build = 0;
++    RTL_OSVERSIONINFOW Vi;
++
++    if (E->Started) return STATUS_SUCCESS;
++
++    E->WriteSeq = 0;
++    E->FlushedSeq = 0;
++    E->HavePrev = FALSE;
++    E->OptDisabled = 0;
++    E->OptLogged = 0;
++    E->OptFailNew = 0;
++    RtlZeroMemory(E->OptAddr, sizeof(E->OptAddr));
++    E->StaticTried = FALSE;
++    E->StaticN = 0;
++    RtlZeroMemory(E->Static, sizeof(E->Static));
++    E->GuardArmed = FALSE;
++    E->FirstCycleOk = FALSE;
++    E->ImageOk = FALSE;
++    E->HaveEpochGuid = FALSE;
++    E->PendingDisplay = 0;
++    E->PendingEpoch = 0;
++    E->DisplayValue = 0;
++    E->DisplayKnown = FALSE;
++    E->EpochValue = 0;
++    E->PostOnPending = FALSE;
++    E->PostOnAt.QuadPart = 0;
++    E->SleepReadFailed = FALSE;
++    E->Stopping = FALSE;
++    E->SleepFlush = FALSE;
++    E->DeferLen = 0;
++    E->DeferBuf[0] = 0;
++    E->QcpepTried = FALSE;
++    E->QcpepFound = FALSE;
++    E->QcpepReason = QREASON_NONE;
++    E->QcpepBase = 0;
++    E->QcpepSize = 0;
++    E->QcpepTimeStamp = 0;
++    E->QcpepRetryAt.QuadPart = 0;
++    E->QcpepLastLog.QuadPart = 0;
++    E->QWriteSeq = 0;
++    E->QFlushedSeq = 0;
++    E->Build = 0;
++    E->Ubr = 0xFFFFFFFFUL;
++    E->WakeFlushPending = FALSE;
++    E->WakeFlushAt.QuadPart = 0;
++    E->UbrUnavailableLogged = FALSE;
++    E->DisplayCbFailed = FALSE;
++    E->ParamGuard = 0;
++    E->EpochHandle = NULL;
++    E->DisplayHandle = NULL;
++    E->Thread = NULL;
++
++    St = AllocResources(E);
+     if (!NT_SUCCESS(St)) {
+-        LogString(E, "# elishnt PsCreateSystemThread failed (Guard already 0)");
++        ReleaseResources(E);          /* single cleanup on a partial alloc */
++        return St;
++    }
++
++    St = OpenParams(E, &Guard, &Interval, &Lines, &SleepFlush);
++    if (!NT_SUCCESS(St)) {
++        SB B;
++        if (E->LogBuf) {
++            SbInit(&B, E->LogBuf, E->LogBufSize);
++            SbStr(&B, "# elishnt cannot open Parameters (0x");
++            SbHex(&B, (ULONG)St, 8);
++            SbStr(&B, "), no reads\n");
++            LogWrite(E, B.Buf, B.Len, TRUE);
++        }
+         ReleaseResources(E);
+         return St;
+     }
++    E->IntervalMs = Interval;
++    E->LogLines = Lines;
++    /* Literal parameter contract: exactly 1 restores the old on-disk sleep
++       log; the default 0 (and any other value) keeps sleep I/O suppressed. */
++    E->SleepFlush = (SleepFlush == 1) ? TRUE : FALSE;
++    E->ParamGuard = Guard;
++
++    /* Build only; the UBR read and the version gate are done by the thread. */
++    RtlZeroMemory(&Vi, sizeof(Vi));
++    Vi.dwOSVersionInfoSize = sizeof(Vi);
++    St = RtlGetVersion(&Vi);
++    if (NT_SUCCESS(St)) Build = Vi.dwBuildNumber;
++    E->Build = Build;
++
++    /* Dispatcher objects are initialized here, exactly once, before the
++       thread is created; PerformInitialization never touches them. */
++    KeInitializeEvent(&E->StopEvent, NotificationEvent, FALSE);
++    KeInitializeEvent(&E->WakeEvent, NotificationEvent, FALSE);
+ 
+     St = PoRegisterPowerSettingCallback(E->Self, &gDisplayStateGuid,
+                                         DisplayCallback, E,
+                                         &E->DisplayHandle);
+     if (!NT_SUCCESS(St)) {
+         E->DisplayHandle = NULL;
+-        LogString(E, "# elishnt display callback registration failed");
++        E->DisplayCbFailed = TRUE;
+     }
+-    if (E->HaveEpochGuid) {
+-        St = PoRegisterPowerSettingCallback(E->Self, &E->EpochGuid,
+-                                            EpochCallback, E,
+-                                            &E->EpochHandle);
+-        if (!NT_SUCCESS(St)) {
+-            E->EpochHandle = NULL;
+-            LogString(E, "# elishnt epoch callback registration failed");
++
++    St = StartThread(E);
++    if (!NT_SUCCESS(St)) {
++        if (E->DisplayHandle) {
++            PoUnregisterPowerSettingCallback(E->DisplayHandle);
++            E->DisplayHandle = NULL;
+         }
++        ReleaseResources(E);
++        return St;
+     }
+ 
+     E->Started = TRUE;
+@@ -3069,10 +3195,6 @@ static VOID Stop(PEXT E)
+         PoUnregisterPowerSettingCallback(E->DisplayHandle);
+         E->DisplayHandle = NULL;
+     }
+-    if (E->EpochHandle) {
+-        PoUnregisterPowerSettingCallback(E->EpochHandle);
+-        E->EpochHandle = NULL;
+-    }
+ 
+     if (E->Thread) {
+         KeSetEvent(&E->StopEvent, IO_NO_INCREMENT, FALSE);

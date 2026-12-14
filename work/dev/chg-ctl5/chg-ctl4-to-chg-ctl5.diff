@@ -1,0 +1,354 @@
+diff --git a/chg-ctl4/src/elishbat.c b/chg-ctl5/src/elishbat.c
+index a624328..02f6940 100644
+--- a/chg-ctl4/src/elishbat.c
++++ b/chg-ctl5/src/elishbat.c
+@@ -9,6 +9,16 @@
+  * Управление ICL 0x1370 по типу зарядника + watchdog pet 0x1643 + температурный контроль.
+  * Windows видит одну батарею: ёмкости в мВт·ч при номинале 3,87 В на ячейку, мощность — сумма I*V ячеек.
+  *
++ * chg-ctl5: правки по вердикту answer-verify-chg-ctl4.md (разделы 4 и 6):
++ *   1) G10: restore 0x1042=1 при ChgTempCtl=1 выполняется ДО early-return по
++ *      ChgCtlErr, если TEMP_STOP уже не активен; state 4 не залипает;
++ *   2) Start/Stop: Guard не остаётся 1 после неудачного Start; GuardSet(0)
++ *      вынесен из Stop в PnP-путь (PASSIVE), в Stop больше нет Zw*;
++ *   3) Stop: REF_STOP ставится до ожиданий; безтаймаутные вызовы описаны;
++ *   4) ChgCtlErr=4/5: ничего не пишем, но температуру оцениваем и state отражаем;
++ *   5) E->Lock — KMUTEX вместо FAST_MUTEX: длинный I2C/SPMI не под fast mutex;
++ *   6) state 4 на выходе из TEMP_STOP; отчёт обновлён.
++ *
+  * chg-ctl4: правки по разбору answer-verify-chg-ctl3.md (пп.2 (4)-(7), 3):
+  *   1) Stop/Start/PnP без бесконечных ожиданий: GuardSet без ZwFlushKey, WorkBusy с таймаутом,
+  *      квиесценция Ref перед MmUnmapIoSpace;
+@@ -24,6 +34,7 @@
+ 
+ #define TAG_POOL      'tbse'
+ #define POLL_SEC      15
++#define HW_LOCK_TIMEOUT_MS 2000   /* chg-ctl5: не ждать KMUTEX дольше 2 с */
+ #define CHG_DUMP_MAX  12          /* проба зарядника: не более 12 проходов после старта */
+ #define CHG_DUMP_GAP  5           /* проба: не чаще одного прохода в 5 с */
+ #define NOMINAL_MV    3870
+@@ -84,7 +95,7 @@ typedef struct {
+     PUCHAR         SpCnfg;                      /* G12: cnfg (read-only) — ownership table */
+     PUCHAR         SpWrUsb, SpWrChg, SpWrMisc;  /* п.3: RW-окна каналов (0x10000*Apid, 0x1000) */
+     ULONG          ApidChg, ApidUsb, ApidMisc;
+-    FAST_MUTEX     Lock;
++    KMUTEX         Lock;        /* chg-ctl5: пассивный мьютекс для длинных I2C/SPMI */
+     CELL           Cell[2];
+     BOOLEAN        Online;
+     ULONG          ChgState;
+@@ -140,6 +151,8 @@ static ULONG GuardGet(VOID)
+     if (!gReg.Buffer || !NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, gReg.Buffer, Q, NULL, NULL))) return 0;
+     return V;
+ }
++/* chg-ctl5 п.3: GuardSet содержит Zw* и поэтому вызывается только на PASSIVE_LEVEL
++   (Start, PollWork, DispPnp). В Stop его больше нет. */
+ static VOID GuardSet(ULONG V)
+ {
+     OBJECT_ATTRIBUTES Oa;
+@@ -219,6 +232,20 @@ static BOOLEAN HwQuiesce(PEXT E, ULONG Ms)
+     return (E->Ref & REF_MASK) == 0;
+ }
+ 
++/* chg-ctl5 п.5: вместо FAST_MUTEX — KMUTEX. Длинные I2C (bit-bang) и SPMI-опросы
++   остаются сериализованными, но ожидание мьютекса идёт на PASSIVE_LEVEL, без
++   busy-wait/APC-spin fast mutex. Ожидание ограничено HW_LOCK_TIMEOUT_MS: если
++   мьютекс занят дольше, проход пропускается (FALSE), а не блокируется навсегда.
++   Все вызывающие (Refresh, ChgDumpPass, ChgControl) работают на PASSIVE_LEVEL;
++   Stop этот мьютекс не берёт. */
++static BOOLEAN HwLock(PEXT E)
++{
++    LARGE_INTEGER T;
++    T.QuadPart = -10 * 1000 * (LONGLONG)HW_LOCK_TIMEOUT_MS;
++    return KeWaitForSingleObject(&E->Lock, Executive, KernelMode, FALSE, &T) == STATUS_SUCCESS;
++}
++static VOID HwUnlock(PEXT E) { KeReleaseMutex(&E->Lock, FALSE); }
++
+ static DRIVER_ADD_DEVICE AddDevice;
+ static DRIVER_UNLOAD Unload;
+ static DRIVER_DISPATCH DispPnp, DispPower, DispIoctl, DispCreateClose, DispPass;
+@@ -394,7 +421,7 @@ static VOID Refresh(PEXT E, BOOLEAN Force)
+     ULONG V;
+     if (!HwEnter(E)) return;   /* chg-ctl4: Stop уже начался — железо не трогаем */
+     Now.QuadPart = (LONGLONG)KeQueryInterruptTime();   /* не системное время: NTP его двигает */
+-    ExAcquireFastMutex(&E->Lock);
++    if (!HwLock(E)) { HwLeave(E); return; }            /* chg-ctl5: не ждём дольше 2 с */
+     if (Force || Now.QuadPart - E->Stamp.QuadPart > 2 * 10000000LL) {
+         ReadCell(&E->Bus[0], &E->Cell[0]);
+         ReadCell(&E->Bus[1], &E->Cell[1]);
+@@ -402,7 +429,7 @@ static VOID Refresh(PEXT E, BOOLEAN Force)
+         if (!SpmiRead(E, E->ApidChg, 0x06, &V)) E->ChgState = V & 7;
+         E->Stamp = Now;
+     }
+-    ExReleaseFastMutex(&E->Lock);
++    HwUnlock(E);
+     HwLeave(E);
+ }
+ static ULONG MwH(ULONG MaH) { return MaH * NOMINAL_MV / 1000; }
+@@ -548,7 +575,7 @@ static VOID ChgDumpPass(PEXT E)
+     if (!E->SpCore || !E->SpObs) n = 0;   /* SPMI не смаплен — пишем только N+T */
+     /* 1. чтение SPMI под замком — быстро, без реестра */
+     if (n) {
+-        ExAcquireFastMutex(&E->Lock);
++        if (!HwLock(E)) return;   /* chg-ctl5: занят дольше 2 с — пропускаем проход */
+         for (i = 0; i < n; i++) {
+             Apid = FindApid(E, 0x200 + (Reg[i] >> 8));
+             V = 0xFFFF;
+@@ -559,7 +586,7 @@ static VOID ChgDumpPass(PEXT E)
+             }
+             Val[i] = V;
+         }
+-        ExReleaseFastMutex(&E->Lock);
++        HwUnlock(E);
+     }
+     /* 2. запись в реестр БЕЗ замка и без ZwFlushKey: один сеанс на проход (27 значений + N + T) */
+     E->ChgDumpN++;
+@@ -728,10 +755,21 @@ static VOID ChgControl(PEXT E)
+ {
+     ULONG ApidUsb = E->ApidUsb, V, Type = 0, Icl, IclMax, LimitIcl = 0x1E, TempSt = 0, PrevTemp = E->TempState;
+     BOOLEAN Plugin = FALSE;
+-    /* chg-ctl4 п.4 (G15): RW-окна не смаплены — управление не начинаем вообще.
+-       Без этого restore/SetIclSafe видели NULL и только увеличивали счётчики ошибок,
+-       а частично смапленное окно могло пропустить аварийную запись. */
+-    if (E->ChgCtlErr == CHG_ERR_NOMAP || E->ChgCtlErr == CHG_ERR_NOOWNER) return;
++    /* G15/G12: RW-окна не смаплены или нет APID с owner==EE0 — писать нельзя,
++       управление не начинаем. chg-ctl5 п.4: температуру всё равно оцениваем
++       (только чтение I2C-данных, уже снятых Refresh), чтобы не потерять тепловой
++       стоп молча. Если стоп/restore требуется — state 4 «не применено», иначе
++       state 2 «управление недоступно». Никаких записей, включая pet: аппаратный
++       BARK (0x1653) остаётся последней защитой, см. REPORT. */
++    if (E->ChgCtlErr == CHG_ERR_NOMAP || E->ChgCtlErr == CHG_ERR_NOOWNER) {
++        if (E->ChgTempCtl) {
++            (VOID)TempCheck(E, &LimitIcl);
++            E->ChgCtlState = (E->TempState == 2 || E->ChgEnOff) ? 4 : 2;
++        } else {
++            E->ChgCtlState = E->ChgEnOff ? 4 : 2;
++        }
++        return;
++    }
+     /* G2/G3/G9/G10: при выключенном ChgTempCtl возвращаем 0x1042=1, если драйвер был в стопе
+        (ChgEnOff или TempState==2). Restore выполняется ДО проверки ChgCtlErr: после ошибки это
+        единственная разрешённая запись, кроме ICL 0x0A и аварийного 0 в TEMP_STOP. При неудаче/неподтверждении restore
+@@ -764,13 +802,11 @@ static VOID ChgControl(PEXT E)
+     if (E->ChgTempCtl) {
+         PrevTemp = E->TempState;
+         TempSt = TempCheck(E, &LimitIcl);
+-        if (TempSt == 0 || TempSt == 1) {
+-            /* chg-ctl4 п.5: температура уже не STOP — state 4 «стоп не применён» больше
+-               не актуален, НО только если restore не требуется (ChgEnOff=0 и PrevTemp!=2).
+-               Если restore ниже не удастся, state 4 будет выставлен снова. */
+-            if (E->ChgCtlState == 4 && !E->ChgEnOff && PrevTemp != 2)
+-                E->ChgCtlState = (E->ChgCtlErr == CHG_ERR_NONE) ? 0 : 2;
+-        }
++        /* chg-ctl5 п.1: state 4 — только «требуемый стоп/restore не применён».
++           Если температура уже не STOP и restore не требуется, 4 не должен
++           залипать. Если restore нужен (ChgEnOff), 4 снимется/подтвердится ниже. */
++        if (E->ChgCtlState == 4 && !E->ChgEnOff && E->TempState != 2 && TempSt != 2)
++            E->ChgCtlState = (E->ChgCtlErr == CHG_ERR_NONE) ? 0 : 2;
+         if (TempSt == TEMP_ERR) {
+             if (E->TempState == 2 || E->ChgEnOff) {
+                 if (!E->ChgEnOff || !ChgIsOff(E)) {
+@@ -790,9 +826,10 @@ static VOID ChgControl(PEXT E)
+             if (E->ChgCtlErr == CHG_ERR_NONE) {
+                 if (E->ChgCtlIcl != 0x0A && !SetIcl(E, 0x0A)) return;
+             } else {
++                E->ChgCtlState = 2;   /* chg-ctl5: ошибка управления, стопа нет */
+                 SetIclSafe(E);
+             }
+-            return;   /* состояние не меняем */
++            return;
+         }
+         if (TempSt == 2) {
+             /* G1/G2/G7/G8: в TEMP_STOP 0x1042=0 повторяем каждый проход, пока ChgEnOff=0
+@@ -812,11 +849,31 @@ static VOID ChgControl(PEXT E)
+             E->ChgCtlState = E->ChgEnOff ? 3 : 4;
+             return;
+         }
++        /* chg-ctl5 п.1 (G10): сюда дошли, значит TEMP_STOP сейчас НЕ активен
++           (TempSt 0/1). Выход из TEMP_STOP и restore 0x1042=1 обязаны произойти
++           ДО early-return по ChgCtlErr — иначе после ошибки ICL заряд остаётся
++           выключенным навсегда. Если restore не подтверждён — ChgEnOff=1,
++           state 4 и повтор на следующем проходе. */
++        if (PrevTemp == 2 || E->ChgEnOff) {
++            if (ChgRestore(E)) {
++                E->ChgEnOff = FALSE;
++                E->ChgCtlState = (E->ChgCtlErr == CHG_ERR_NONE) ? 0 : 2;
++            } else {
++                E->ChgEnOff = TRUE;
++                E->ChgCtlState = 4;
++                if (E->ChgCtlErr != CHG_ERR_NONE) SetIclSafe(E);
++                return;
++            }
++        }
+     }
+-    /* G10 (chg-ctl4 п.6): после ошибки разрешены только restore 0x1042=1 (выше),
++    /* G10 (chg-ctl5 п.1): после ошибки разрешены только restore 0x1042=1 (выше),
+        ICL 0x0A (SetIclSafe) и аварийный 0x1042=0 в TEMP_STOP/TEMP_ERR. Сюда дошли,
+        значит TEMP_STOP нет — обычных записей не будет. */
+-    if (E->ChgCtlErr != CHG_ERR_NONE) { SetIclSafe(E); return; }
++    if (E->ChgCtlErr != CHG_ERR_NONE) {
++        E->ChgCtlState = 2;
++        SetIclSafe(E);
++        return;
++    }
+     /* 1. Читаем USBIN plugin и APSD (п.5: ошибка чтения 0x1310 — не отключение) */
+     if (ApidUsb == 0xFFFFFFFF) { E->ChgReadErr++; return; }
+     if (SpmiRead(E, ApidUsb, REG_USBIN_RT, &V)) { E->ChgReadErr++; return; }
+@@ -852,23 +909,9 @@ static VOID ChgControl(PEXT E)
+         Icl = IclByType(Type, IclMax);
+     }
+     if (Icl < 0x0A) Icl = 0x0A;
+-    /* 5. Температурный ограничитель: выход из стопа и ограничение ICL.
+-       Вход в стоп и TEMP_ERR уже обработаны выше — до early-return по ChgCtlErr. */
++    /* 5. Температурный ограничитель: только ограничение ICL при TempSt==1.
++       Выход из TEMP_STOP и restore уже сделаны выше — до early-return по ChgCtlErr. */
+     if (E->ChgTempCtl) {
+-        if (PrevTemp == 2 || E->ChgEnOff) {
+-            /* G2: выход из TEMP_STOP — по ChgEnOff, а не только по PrevTemp. Если вернуть
+-               заряд не удалось, остаёмся в стопе и повторим на следующем проходе.
+-               chg-ctl4 п.5: неудачный restore снова выставляет state 4, чтобы журнал
+-               не показывал 0/3 вместо «не применено». */
+-            if (ChgRestore(E)) {
+-                E->ChgEnOff = FALSE;
+-                /* chg-ctl4 п.5: restore подтверждён — state 3/4 (стоп/не применено)
+-                   больше не актуален; если кабель отключён, ниже вернёмся с 0, а не с 3/4. */
+-                if (E->ChgCtlState == 3 || E->ChgCtlState == 4)
+-                    E->ChgCtlState = (E->ChgCtlErr == CHG_ERR_NONE) ? 0 : 2;
+-            }
+-            else { E->ChgEnOff = TRUE; E->ChgCtlState = 4; return; }
+-        }
+         if (TempSt == 1) {
+             if (Icl > LimitIcl) Icl = LimitIcl;
+         }
+@@ -900,12 +943,15 @@ static VOID PollWork(PDEVICE_OBJECT Dev, PVOID Ctx)
+         /* chg-ctl4 п.7: тестовый сдвиг читается вне замка, применяется только в TempCheck
+            (TempCheck вызывается только при ChgTempCtl=1). */
+         E->TempTestOffset = (LONG)RegGet(L"ChgTempTestOffset", 0);
+-        ExAcquireFastMutex(&E->Lock);
+-        ChgControl(E);      /* управление ICL/watchdog/температурой — SPMI под замком */
+-        /* п.6: pet при ChgCtlErr==0. G1 safety: если TEMP_STOP не применён (state 4)
+-           и ограничитель включён — не кормим watchdog, чтобы bark снял заряд. */
+-        if (E->ChgCtlErr == CHG_ERR_NONE && !(E->ChgCtlState == 4 && E->ChgTempCtl)) WdogPet(E);
+-        ExReleaseFastMutex(&E->Lock);
++        if (HwLock(E)) {
++            ChgControl(E);  /* управление ICL/watchdog/температурой — SPMI под замком */
++            /* п.6: pet при ChgCtlErr==0. G1 safety: если TEMP_STOP не применён (state 4)
++               и ограничитель включён — не кормим watchdog, чтобы bark снял заряд. */
++            if (E->ChgCtlErr == CHG_ERR_NONE && !(E->ChgCtlState == 4 && E->ChgTempCtl)) WdogPet(E);
++            HwUnlock(E);
++        }
++        /* chg-ctl5: мьютекс занят дольше HW_LOCK_TIMEOUT_MS — пропускаем проход
++           управления; следующий PollWork повторит. Stop это не блокирует. */
+     }
+     Totals(E, &D, &F, &R, &Mv, &Mw, &Amw, &T, &Cy);
+     S = PowerState(E, Mw, R, F);
+@@ -1064,12 +1110,22 @@ static NTSTATUS Start(PEXT E)
+     /* chg-ctl4: если прошлый Stop не дождался work item/callback, второй экземпляр
+        работы на том же EXT запускать нельзя. WorkBusy проверяем отдельно: DPC мог
+        уже поставить work item, который ещё не вошёл в HwEnter. */
+-    if ((E->Ref & REF_MASK) || E->WorkBusy) { E->StopFailed = TRUE; return STATUS_DEVICE_BUSY; }
++    if ((E->Ref & REF_MASK) || E->WorkBusy) {
++        E->StopFailed = TRUE;
++        /* chg-ctl5 п.2: неудачный Start не должен оставлять Guard=1 — иначе
++           следующая загрузка (StopFailed уже не помнит) откажет по Guard. */
++        GuardSet(0);
++        return STATUS_DEVICE_BUSY;
++    }
+     /* Прошлый Stop мог не освободить IO/class (таймаут). Пока REF_STOP ещё стоит,
+        добиваем quiesce, выгружаем class и только потом освобождаем IO. Это закрывает
+        гонку с battery-callback, который иначе мог бы войти в Refresh во время HwFree. */
+     if (E->HwInited || E->Class) {
+-        if (!HwQuiesce(E, 5000)) { E->StopFailed = TRUE; return STATUS_DEVICE_BUSY; }
++        if (!HwQuiesce(E, 5000)) {
++            E->StopFailed = TRUE;
++            GuardSet(0);   /* chg-ctl5 п.2: то же для cleanup-ветки Start */
++            return STATUS_DEVICE_BUSY;
++        }
+         if (E->Class) { BatteryClassUnload(E->Class); E->Class = NULL; }
+         HwFree(E);
+     }
+@@ -1112,23 +1168,28 @@ static BOOLEAN WaitWorkBusy(PEXT E, ULONG Ms)
+     }
+     return !E->WorkBusy;
+ }
+-/* chg-ctl4: остановка без бесконечных ожиданий.
+-   1) Started=0, таймер снят, DPC слиты;
++/* chg-ctl5: остановка без бесконечных ожиданий и без Zw*.
++   1) Started=0, REF_STOP (новые входы в железо запрещены), таймер снят, DPC слиты;
+    2) WorkBusy ждём не более 5 с;
+    3) затем HwQuiesce (Ref) не более 5 с — на случай battery-callback;
+    4) только после этого BatteryClassUnload + HwFree (MmUnmapIoSpace).
+-   E->Lock здесь не берём: под ним busy-poll I2C/SPMI, и ожидание мьютекса снова стало бы
++   E->Lock здесь не берём: под ним длинные I2C/SPMI, и ожидание мьютекса снова стало бы
+    бесконечным. Вместо него — Ref, который считает все входы в железо.
+    Если work item/callback не закончился — НЕ размапливаем и НЕ удаляем device:
+-   лучше утечка, чем use-after-unmap. Возвращает TRUE, если ресурсы освобождены. */
++   лучше утечка, чем use-after-unmap. Возвращает TRUE, если ресурсы освобождены.
++   GuardSet(0) сюда НЕ входит (в Stop нет Zw*): его делает DispPnp после возврата Stop. */
+ static BOOLEAN Stop(PEXT E)
+ {
+     if (!E->Started && !E->HwInited && !E->Class && !E->WorkBusy && !(E->Ref & REF_MASK)) return TRUE;
+     E->Started = FALSE;
++    /* chg-ctl5 п.3: REF_STOP до ожиданий. Work item, ещё не вошедший в HwEnter,
++       сам сбросит WorkBusy; уже вошедший добивается через Ref. */
++    InterlockedOr(&E->Ref, REF_STOP);
+     KeCancelTimer(&E->Timer);
++    /* Без таймаута: ждёт завершения поставленных DPC. DPC тут короткий
++       (Started + IoQueueWorkItem), поэтому риск ограничен; см. REPORT. */
+     KeFlushQueuedDpcs();
+     if (!WaitWorkBusy(E, 5000)) {
+-        InterlockedOr(&E->Ref, REF_STOP);   /* новые входы запрещены */
+         E->StopFailed = TRUE;
+         return FALSE;
+     }
+@@ -1136,12 +1197,12 @@ static BOOLEAN Stop(PEXT E)
+         E->StopFailed = TRUE;
+         return FALSE;
+     }
++    /* BatteryClassUnload и MmUnmapIoSpace (в HwFree) тоже без таймаута — это
++       внешние вызовы. Порядок не меняем: сначала quiesce, потом unload/unmap,
++       иначе возможен callback на отмапленную память. */
+     if (E->Class) { BatteryClassUnload(E->Class); E->Class = NULL; }
+     HwFree(E);
+     E->StopFailed = FALSE;
+-    /* chg-ctl4: чистый Stop снимает Guard (без ZwFlushKey) — иначе restart в первые
+-       45 с после старта упирался бы в Guard=1. При таймауте Guard остаётся 1. */
+-    GuardSet(0);
+     return TRUE;
+ }
+ 
+@@ -1155,7 +1216,7 @@ static NTSTATUS AddDevice(PDRIVER_OBJECT Drv, PDEVICE_OBJECT Pdo)
+     E = (PEXT)Dev->DeviceExtension;
+     RtlZeroMemory(E, sizeof(*E));
+     E->Self = Dev; E->Pdo = Pdo; E->Tag = 1;
+-    ExInitializeFastMutex(&E->Lock);
++    KeInitializeMutex(&E->Lock, 0);   /* chg-ctl5: KMUTEX для длинных I2C/SPMI */
+     KeInitializeTimerEx(&E->Timer, NotificationTimer);
+     KeInitializeDpc(&E->Dpc, PollDpc, E);
+     E->Work = IoAllocateWorkItem(Dev);
+@@ -1176,6 +1237,7 @@ static NTSTATUS DispPnp(PDEVICE_OBJECT Dev, PIRP Irp)
+     PEXT E = (PEXT)Dev->DeviceExtension;
+     PIO_STACK_LOCATION Sp = IoGetCurrentIrpStackLocation(Irp);
+     NTSTATUS St;
++    BOOLEAN Freed;
+     switch (Sp->MinorFunction) {
+     case IRP_MN_START_DEVICE:
+         St = IoForwardIrpSynchronously(E->Lower, Irp) ? Irp->IoStatus.Status : STATUS_UNSUCCESSFUL;
+@@ -1184,10 +1246,17 @@ static NTSTATUS DispPnp(PDEVICE_OBJECT Dev, PIRP Irp)
+     case IRP_MN_SURPRISE_REMOVAL:
+     case IRP_MN_STOP_DEVICE:
+         Stop(E);
++        /* chg-ctl5 п.3: единственное место снятия Guard на пути Stop — PnP
++           (PASSIVE_LEVEL). В самом Stop Zw* больше нет. Снимаем и при Stop()==FALSE:
++           это не crash-loop, а таймаут; иначе после перезагрузки Guard=1 навсегда
++           заблокирует загрузку. Если Stop зависнет, сюда не дойдём — Guard останется 1. */
++        GuardSet(0);
+         Irp->IoStatus.Status = STATUS_SUCCESS;
+         break;
+     case IRP_MN_REMOVE_DEVICE:
+-        if (!Stop(E)) {
++        Freed = Stop(E);
++        GuardSet(0);   /* chg-ctl5 п.2/3: снятие Guard вне Stop, на PASSIVE_LEVEL */
++        if (!Freed) {
+             /* Work item/callback ещё жив: device extension, work item и Lower нельзя
+                освобождать. Завершаем remove с утечкой — это безопаснее UAF/BSOD. */
+             Irp->IoStatus.Status = STATUS_SUCCESS;

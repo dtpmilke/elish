@@ -1,0 +1,1 @@
+Offline ARM64 only. .\run45.ps1 for APSS, memory, WDDM and build, python -B bundle.py. Match 4-page log allocation and low-byte encoding to pinned p2j, verify overlap both directions, last valid VA, exact register and zero last byte. Risk 1 mismatch of allocation and hardware length. No device, signing or deployment.

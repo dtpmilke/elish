@@ -1,0 +1,36 @@
+# E1ao (2026-11-12 17:25–17:45, на базе soid3) — проба PoFx: SKIP-RPM УБРАН, зонды KernelApcDisable/мьютексов
+- ESP esp-fixed (debug-cycle), UEFI Mu-elish-dcvs1-resi14-soid3.img (18e58857), preset-e1ao.kd (24 строки), один gpu-arm (исправленный). Итог: BSOD 0x20 (APC_INDEX_MISMATCH) — ожидаемая стена №7. Загрузка с большим числом точек медленнее (SSH за ~60 с после старта, нужен запас).
+## ФАКТЫ (лог kd)
+- Последовательность StartRuntimePowerManagement (все w0/APC в логе):
+  RPM вход APC=-3 → SetDeviceHandle ret w0=0, APC=-3 → CtlReq#1 ret **w0=c00000bb**, APC=-3 → PoFxStart ret w0=0, APC=-3 → CtlReq#2 ret **w0=c00000bb, APC=-4**, MutantListHead потока изменился (…7100 → …83b0) → PoRegisterPowerSettingCallback ret 0, APC=-4 → RPM ret 0 APC=-4.
+- Виновник утечки: ВТОРОЙ вызов dxgkrnl!DXGADAPTER::DdiPowerRuntimeControlRequest (после PoFxStart) — в qcdx DxgkDdiPowerRuntimeControlRequest 0x6fc0 (слот 0x280).
+- Незакрытый мьютекс: KMUTANT по адресу ctx+0x4398 (ctx из [QCR] x1 = ffff8f0711df4000, мьютекс ffff8f0711df8398; OwnerThread = поток запуска, ApcDisable=1).
+## Причина в коде qcdx (дизассемблер, [факт])
+- 0x6fc0 → диспетчер по GUID → обработчик B (0x7364..): берёт KeWaitForSingleObject(ctx+0x4398) на 0x73a4, ставит w26=1; освобождение — в хвосте 0x75c0 (`cbz w26,0x75d8` → KeReleaseMutex(ctx+0x4398) на 0x75d0). ДВА выхода по ошибке обходят хвост: 0x7618 (после `bl 0x87b0` при w21≠0, лог 0x3d7) и 0x75f0 (после `bl 0x8048` при w21≠0, лог 0x3e9) — оба `b 0x76a8` (эпилог) БЕЗ освобождения. Обработчик A (0x7140) корректен (w23 + release 0x7284).
+- Значит ошибка из 0x8048 (PoFxIssueComponentPerfStateChange внутри, 0x8400) или 0x87b0 → ранний выход с удержанным мьютексом → KernelApcDisable −1 → BSOD 0x20 при выходе потока. SKIP-RPM скрывал это.
+## Вывод / что чинить по-настоящему
+1. Реальная ПЕРВОПРИЧИНА — почему запросы вернули c00000bb (STATUS_NOT_SUPPORTED): CtlReq#1 тоже вернул c00000bb (там без утечки), т.е. dxgkrnl шлёт PERF-STATE-запрос, а qcdx (или PoFx) его не поддерживает на этом пути. Надо выяснить, кто возвращает c00000bb: 0x8048/0x87b0 (ветка w21≠0), PoFxIssueComponentPerfStateChange, либо сам диспетчер 0x6fc0 (неизвестный GUID).
+2. Баг qcdx (утечка на ошибочных выходах 0x75f0/0x7618) — исправляется в p1d: ветка на хвост освобождения (или перенос release перед `b 0x76a8`). Подпись/установка — по правилам (разработчик + независимая проверка + координатор).
+
+## Разбор c00000bb (разведчик a0f4071c + кольцо ошибок с замороженной цели)
+- Предпосылка «оба вызова одной веткой» неверна [факт, байты dxgkrnl]: CtlReq#1 (до PoFxStart) шлёт GUID {cba549d4-cf3a-445c-9468-2383fd523116} → qcdx обработчик C (0x7148, PoFxRegisterCrashdumpDevice(ctx+0x4570)); CtlReq#2 (после PoFxStart) шлёт {6c929c1d-7d76-4538-93ad-449dc9fdc239} → обработчик B (0x7364) → цикл 0x87b0/0x8048. dxgkrnl-обёртка DdiPowerRuntimeControlRequest сравнивает ret с литералом (вероятно c00000bb) — dxgkrnl терпит bb.
+- ctx (живая цель): [ctx+0x4570]=ffff8f070bce2360 (PoFx-хэндл ЗАПИСАН), [ctx+0x4578]=0, [ctx+0x42d0]=1, [ctx+0x42d4]=1 ⇒ прежнее предположение «8048 даёт bb из-за [42d4]==0» не подтверждается.
+- Кольцо ошибок уровня 0 (e1ao-ring.bin, база модуля 0xe3d40000, RVA = callerRVA−base): цепочка при CtlReq#2: **seq126 RVA 0x2c1c94 лог 0xbe9 args=(1, c00000bb)** — ПЕРВЫЙ источник bb: функция около 0x2c1c20: `obj = [[ctx+0xf10] + idx*0x318 + 0x300]`, вызов `[[obj]+0x10](obj,&out)` вернул c00000bb для узла idx=1; далее 0x295408 (лог 0x10fd), 0x2c1f3c (0xc84), 0x2570bc(0x18d0), 0x9128 (0xd5, args …c00000bb), 0x7614 (лог 0x3e9) — цепочка вверх до обработчика B, который выходит по 0x75f0 БЕЗ release.
+- Т.е. корень не в PoFx, а в объекте по [узел+0x300] (vtable+0x10): запрос состояния/перф-узла idx=1 «не поддерживается». Что за объект (провайдер ACPI PMCL "PROVIDERS" / QueryInterface другого драйвера?) и кто его заполняет — НЕ установлено. Узел 1 = второй компонент PMCL (GRAPHICS, id 1).
+
+## ИСПРАВЛЕНИЕ (18:30, по замечанию Fable; кольцо — порядок seq)
+- Вывод «корень в объекте [узел+0x300]» НЕВЕРЕН: кластер seq123–134 (RVA 0x2cdb04, 0x2c1c94, 0x295408, 0x2c1f3c, 0x2970bc[не 0x2570bc]) идёт в кольце РАНЬШЕ обоих ControlRequest (зонд [RPM-CtlReq] сработал всего 2 раза) — это иное, более раннее событие (таблица колбэков slots 0..10 по qcdx+0x2535b0 шаг 0x190: заполнены только 1 и 6; остальное NULL — факт о том событии, не о CtlReq#2).
+- К CtlReq#2 относятся только seq158 (0x28481c, лог 0x128, args (0, c0000002)), seq159 (0x7450, лог 0x392: bl 0x284490 в обработчике B вернул ошибку), seq162 (0x9128, лог 0xd5, внутри 0x9038, bb), seq163 (0x7614, лог 0x3e9, выход без release).
+- ПЕРВАЯ ОШИБКА CtlReq#2 [факт, дизассемблер+импорты]: функция 0x284490: на 0x284724–0x284738 вызов `nt!PoFxRegisterComponentPerfStates` (IAT 0x14a170) вернул **c0000002 (STATUS_NOT_IMPLEMENTED)** для компонента idx=0 → лог 0x128 → bl 0x284490 fail → B идёт по ошибке и выходит без release. (Обработчик C на 0x14a168 = PoFxRegisterCrashdumpDevice; его bb утечки не даёт.)
+- Условие вызова 0x284490 в B: кольцо показывает, что он вызван, хотя [ctx+0x4578]=0 — условие надо перепроверить (0x73f0–0x7430).
+- Гипотеза (не факт): PoFx не может зарегистрировать перф-состояния GPU через PEP (нет описания перф-состояний компонента в PEP0/ACPI или qcpep не принимает запрос) → общая причина стен №5 (утечка → 0x20) и №6 (индекс −1).
+- Ранее ошибочный вывод о [узел+0x300] из E1ao-записей удалён из NEXT.md.
+
+## Причина NOT_IMPLEMENTED (разведчик a1f920a4 + проверка по WDK и learn.microsoft.com, 18:50)
+- [факт, wdm.h 10.0.28000 + документация MS] PoFxRegisterComponentPerfStates(Handle, Component, Flags, Callback, InputStateInfo, OutputStateInfo): qcdx вызывает с x0=[ctx+0x4570], x1=компонент, **x2=Flags=6** (PERF_QUERY_ON_F0 0x2 | QUERY_ON_ALL_IDLE_STATES 0x4, БЕЗ PERF_PEP_OPTIONAL 0x1), x3=callback 0x92c0, x4=InputStateInfo (состояния даёт драйвер), x5=OutputStateInfo=NULL (правильно).
+- [факт, MS Learn] STATUS_NOT_IMPLEMENTED = «в Flags нет PO_FX_FLAG_PERF_PEP_OPTIONAL и PEP не может управлять перф-состояниями этого устройства». С флагом 0x1 вызов успешен и без поддержки PEP (для «драйвер работает с PEP или без»/логирование).
+- Значит: qcpep НЕ принял перф-состояния GPU0 (запрос PEP_DPM_REGISTER_COMPONENT_PERF_STATES). Это причина стен №5 (утечка → 0x20) и №6 (индекс −1): PoFx не работает для GPU0.
+- В qcpep8250.sys: строки `%s.PStateSet.%d`, `PEP_PSTATE`, `PepSelectPState`, `PepPerformanceWorkV2` и ЖЁСТКАЯ проверка `"Can only have PStates or PStateSets or Discoverable PStates in same device."` (смесь типов в описании устройства PEP0 — кандидат на причину отказа для GPU0); в DSDT строки PerfStateCount нет.
+## Два пути
+A (правильный, конфигурация): сделать так, чтобы qcpep принимал перф-состояния GPU0 — сверить имена/число PSTATE_SET в PEP0 для GPU0 (G0MD live.dsl ~3740; наша SSDT H0MD/H1MD правлены вручную) с наборами, которые qcdx регистрирует (из PMCL ENGINE_PSTATE_SET P004/P007: GRAPHICS_FREQ_CONTROL и др.); проверить нарушение правила «PStates/PStateSets/Discoverable в одном устройстве».
+B (обход в драйвере, p1d): Flags 6→7 на RVA 0x284730 (`mov x2,#6` d28000c2 → d28000e2): регистрация пройдёт, но PEP не будет управлять тактами GPU через PoFx (только логирование) — костыль, если A недостижим.

@@ -1,0 +1,86 @@
+--- host_adapter.before.py
++++ host_adapter.py
+@@ -63,6 +63,19 @@
+     value = tuple(map(int, token.split(":")))
+     require(value[2] > 0, "unknown log creation identity")
+     return value
++
++
++def kd_output_lines(raw):
++    """Strip only repeated KD prompts, never input echoes or arbitrary text."""
++    return [re.sub(r'^(?:\s*(?:\d+:\s*)?kd>\s*)+', '', line).strip()
++            for line in raw.splitlines()]
++
++
++def extension_load_command(path):
++    require(isinstance(path, str) and not any(c in path for c in '\"\r\n\0;'),
++            "unsafe extension load path")
++    # Backslashes are escapes inside KD quoted strings. Preserve the same file.
++    return '.load "' + path.replace('\\', '/') + '"'
+ 
+ 
+ @dataclass(frozen=True)
+@@ -112,14 +125,23 @@
+ 
+     def _run(self, args, timeout):
+         require(math.isfinite(timeout) and timeout >= 1, "at least one second bounded dispatch required")
++        # Python inherits pwsh's module path without its direct-launch cleanup.
++        # Pin inbox Windows PowerShell modules only for this child process.
++        env = os.environ.copy()
++        ps_home = Path(env.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0"
++        env["PSModulePath"] = str(ps_home / "Modules")
+         try:
+-            completed = subprocess.run(["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
++            completed = subprocess.run([str(ps_home / "powershell.exe"), "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *args],
+                                        capture_output=True, text=True, timeout=timeout, check=False,
++                                       env=env,
+                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+         except subprocess.TimeoutExpired as exc:
+             raise model.Refusal("sender subprocess timed out; outcome pending, no retry") from exc
++        require(completed.returncode == 0,
++                f"sender/probe failed (exit {completed.returncode}); outcome must be reviewed: "
++                + completed.stderr.strip()[:1000])
++        require(bool(completed.stdout.strip()), "sender/probe returned empty JSON; outcome must be reviewed")
+         result = strict_json(completed.stdout)
+-        require(completed.returncode == 0, "sender/probe failed; outcome must be reviewed")
+         return result
+ 
+     def probe(self, timeout=4.0):
+@@ -331,8 +353,8 @@
+         require(a[0] == b[0] == c[0] == d[0] and a[2] == b[2] == c[2] == d[2] and
+                 a[1] <= b[1] <= c[1] <= d[1], "ACK cursor outside unrotated runtime interval")
+         raw = self._raw_interval(result["LogPos"], result["LogPosEnd"])
+-        # Exact standalone line only: prompt/command echo and >>> transcripts fail.
+-        require(sum(line.strip() == ack for line in raw.splitlines()) == 1, "ACK must be one standalone raw output line")
++        # Exact output after optional KD prompts; input echoes remain ineligible.
++        require(kd_output_lines(raw).count(ack) == 1, "ACK must be one standalone raw output line")
+         return raw
+ 
+     def bootstrap(self, timeout=8.0):
+@@ -345,7 +367,7 @@
+             self.pending = True
+             nonce = uuid4().hex
+             self._write(f"{nonce}-load-pending.json", {"operation": "load", "start": self.now()})
+-            result = self.sender.send(f'.load "{self.pins.extension_path}"', self._stage_budget(timeout))
++            result = self.sender.send(extension_load_command(self.pins.extension_path), self._stage_budget(timeout))
+             self.pending = False
+             post = self._probe()
+             self._confirmed(result, pre, post)
+@@ -425,7 +447,7 @@
+             require(remaining >= 1, "request budget exhausted before runtime verification")
+             post = self._probe(timeout=min(4.0, remaining))
+             raw = self._confirmed(result, pre, post)
+-            lines = [line for line in raw.splitlines() if line.startswith("HFI_BRIDGE_JSON:")]
++            lines = [line for line in kd_output_lines(raw) if line.startswith("HFI_BRIDGE_JSON:")]
+             require(len(lines) == 1, "one anchored bridge JSON output required; echoes are not receipts")
+             bridge = strict_json(lines[0][len("HFI_BRIDGE_JSON:"):])
+             require(bridge.get("schema") == "hfi-kd-bridge-v1" and bridge.get("request_nonce") == request.request_id
+@@ -483,7 +505,7 @@
+             return snapshot
+         raw = self._raw_interval(self._install_cursor, end_cursor)
+         marker = f"[HFI-TIMEOUT-STOP:{self._owned_bp.owner}]"
+-        require(sum(line.strip() == marker for line in raw.splitlines()) == 1,
++        require(kd_output_lines(raw).count(marker) == 1,
+                 "exact one-shot hit marker after installation baseline missing or ambiguous")
+         require(model.BreakpointLifecycle._exact(self._owned_bp, request.breakpoint), "hit ownership mismatch")
+         self._last_hit = True

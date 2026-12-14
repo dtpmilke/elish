@@ -1,0 +1,33 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\fixes\\nvtbb-wdt\\build-nosign.sh" "b/C:\\elish-pc\\work\\dev\\nvtbb-disp\\build-nosign.sh"
+index 313aa80..bf3dab6 100644
+--- "a/C:\\elish-pc\\work\\dev\\fixes\\nvtbb-wdt\\build-nosign.sh"
++++ "b/C:\\elish-pc\\work\\dev\\nvtbb-disp\\build-nosign.sh"
+@@ -1,15 +1,15 @@
+ #!/bin/bash
+ # Сборка nvtbb.sys (ARM64 KMDF) clang-cl + lld-link, БЕЗ подписи.
+-# Флаги как у data\xe\elish-power\out\nvtbb-d0.sys: -DNVT_RELEASE -DNVT_FIX_D0 (POWER-PLAN-2026-11-04.md:49).
+-# Выход: C:\elish-pc\work\dev\fixes\out\nvtbb-wdt\nvtbb-d0fix.unsigned.sys (замена out\nvtbb-d0.sys)
++# Флаги: -DNVT_RELEASE -DNVT_FIX_D0 -DNVT_FIX_DISP (nvtbb-disp поверх nvtbb-d0fix).
++# Выход: C:\elish-pc\work\dev\nvtbb-disp\out\nvtbb-disp.unsigned.sys
+ set -e
+ cd "$(dirname "$0")"
+ W=~/winsdk/microsoft.windows.wdk.arm64.10.0.28000.2526/c
+ S=~/winsdk/microsoft.windows.sdk.cpp.10.0.28000.2957/c
+ V=10.0.28000.0
+ KMDF=1.17
+-OUT=/mnt/c/elish-pc/work/dev/fixes/out/nvtbb-wdt
+-NVT_DEFS=${NVT_DEFS:-"-DNVT_RELEASE -DNVT_FIX_D0"}
++OUT=/mnt/c/elish-pc/work/dev/nvtbb-disp/out
++NVT_DEFS=${NVT_DEFS:-"-DNVT_RELEASE -DNVT_FIX_D0 -DNVT_FIX_DISP"}
+ mkdir -p $OUT
+ clang --driver-mode=cl --target=aarch64-pc-windows-msvc /c /kernel /GS- /O2 /Zl /W3 /Gy \
+   -Wno-ignored-pragma-intrinsic -Wno-microsoft-anon-tag -Wno-pragma-pack -Wno-unknown-pragmas \
+@@ -22,7 +22,7 @@ clang --driver-mode=cl --target=aarch64-pc-windows-msvc /c /kernel /GS- /O2 /Zl
+ rm -rf $OUT/wde && mkdir -p $OUT/wde && (cd $OUT/wde && llvm-ar x $W/Lib/wdf/kmdf/ARM64/$KMDF/wdfdriverentry.lib)
+ for o in $OUT/wde/*.obj; do llvm-objcopy --remove-section=.impcall --remove-section=.chks64 "$o" "$o"; done
+ lld-link /DRIVER /TSAWARE:NO /SUBSYSTEM:NATIVE,10.0 /ENTRY:NvtImageEntry /MACHINE:ARM64 /NODEFAULTLIB /RELEASE /OPT:REF \
+-  /SECTION:.data,RW /MAP:$OUT/nvtbb.map /OUT:$OUT/nvtbb-d0fix.unsigned.sys $OUT/nvtbb.obj $OUT/stubs.obj \
++  /SECTION:.data,RW /MAP:$OUT/nvtbb.map /OUT:$OUT/nvtbb-disp.unsigned.sys $OUT/nvtbb.obj $OUT/stubs.obj \
+   $OUT/wde/*.obj $W/Lib/wdf/kmdf/ARM64/$KMDF/wdfldr.lib \
+   $W/Lib/$V/km/ARM64/ntoskrnl.lib $W/Lib/$V/km/ARM64/hal.lib
+ ls -la $OUT

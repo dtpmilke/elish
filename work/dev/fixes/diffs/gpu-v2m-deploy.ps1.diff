@@ -1,0 +1,16 @@
+--- /mnt/c/elish-pc/data/xe/elish-gpu/work/v2m-20261104/package-v2m-32ea6acaf92a/gpu-v2m-deploy.ps1	2026-11-04 02:00:09.092441000 +0400
++++ scripts/gpu-v2m-deploy.ps1	2026-11-05 01:35:54.476258600 +0400
+@@ -21,6 +21,12 @@
+ icacls $target /grant '*S-1-5-32-544:F' | Out-Null
+ if($LASTEXITCODE -ne 0){throw 'icacls failed'}
+ Copy-Item -LiteralPath $new -Destination $target -Force
+-if((Get-FileHash $target -Algorithm SHA256).Hash -ne $expected){throw 'Deployed hash mismatch'}
++if((Get-FileHash $target -Algorithm SHA256).Hash -ne $expected){
++  # полуправленный .sys в DriverStore недопустим: возвращаем v2a из проверенного бэкапа
++  Copy-Item -LiteralPath "$backup\qcdxkm8250.sys" -Destination $target -Force
++  $hb=(Get-FileHash $target -Algorithm SHA256).Hash
++  if($hb -ne $baseline){throw "Deployed hash mismatch AND restore failed ($hb)"}
++  throw 'Deployed hash mismatch; original restored from backup'
++}
+ Get-AuthenticodeSignature $target | Format-List Status,StatusMessage | Out-String
+ Get-ItemProperty $svc | Select-Object Start,ImagePath | Format-List | Out-String

@@ -1,0 +1,74 @@
+#pragma once
+#include "elish_mmu1_board.h"
+
+/* Board-owned GraphicsGmuPT. Only the full MDL path is supported.
+   Reserve three exact cache spans, dummy, log and HFI in that order.
+   All objects start unbound, use the normal full-size MDL operation
+   (no sparse or secondary binding) and remain exclusive until close.
+   The owner validates object extents and the dedicated GraphicsGmuPT
+   attachment against its live MMU1 allocation, not a registry snapshot. */
+typedef struct ElishPtRange {
+    PVOID object;
+    ULONGLONG va;
+    SIZE_T bytes;
+    /* Owner attests bidirectional DMA coherence with MmCached CPU views
+       over this reservation's entire lifetime, including live HFI. */
+    BOOLEAN coherent;
+} ElishPtRange;
+typedef struct ElishPtTable {
+    PVOID table;
+    PVOID lease;
+    ULONG sid,bank;
+    /* Actual creation inputs and live attachment reported under lease.
+       The selector is distinct from the bank and from the stream ID. */
+    ULONGLONG base,bytes;
+    ULONG createFlags,selector,attachFlags;
+    PVOID bankContext,attachment;
+    ElishPtRange ranges[ELISH_GMU_MAP_COUNT];
+} ElishPtTable;
+typedef struct ElishPtOwner {
+    PVOID context;
+    ElishPtV1 expected; /* From the pinned provider, never synthesized from RVAs. */
+    /* Pin failure leaves no claim. Unpin failure retains the claim. */
+    NTSTATUS (*pin)(PVOID,PDEVICE_OBJECT,ULONG,ULONG);
+    NTSTATUS (*unpin)(PVOID);
+    /* Under reset and an active MMU1 vote. No retained output pointer.
+       Partial reservations must return a cleanup lease even on error. */
+    NTSTATUS (*open)(PVOID,PVOID,ElishPtTable *);
+    /* Resume from the first remaining range/context after partial close.
+       Keep the lease valid and exclusive on failure. Do not replay a
+       completed release. Only success consumes the lease. */
+    NTSTATUS (*close)(PVOID,PVOID);
+    /* On ambiguous bind/unbind report whether this exact MDL is still
+       bound. Return failure if partial, pending or otherwise unknown. */
+    NTSTATUS (*resolve)(PVOID,PVOID,PMDL,BOOLEAN *);
+    /* Observe this flush on the active bank. Success alone is insufficient. */
+    NTSTATUS (*confirm)(PVOID,PVOID,PVOID,BOOLEAN *);
+    /* The platform must keep the clock and rail lease stable throughout
+       each operation until the MMU vote is dropped. No MMIO in this check. */
+    BOOLEAN (*power_held)(PVOID,PVOID);
+} ElishPtOwner;
+typedef struct ElishPtPage {
+    PMDL mdl;
+    PVOID cpu;
+    BOOLEAN bound,ambiguous,dirty;
+} ElishPtPage;
+typedef struct ElishGmuPt {
+    ElishPtOwner owner;
+    ElishPtTable table;
+    ElishPtPage pages[ELISH_GMU_MAP_COUNT];
+    ElishMmu1Power *power;
+    const ElishPowerProvider *bus;
+    PVOID reset_owner;
+    BOOLEAN (*reset_held)(PVOID);
+    ULONG count;
+    BOOLEAN pinned,initialized,draining;
+} ElishGmuPt;
+typedef struct ElishPtBoard {
+    ElishMmu1Board board;
+    ElishGmuPt pt;
+} ElishPtBoard;
+NTSTATUS ElishInitPtBoardLocked(ElishPtBoard *,const ElishPlatformGrant *,
+    const ElishMmu1Binding *,const ElishPtOwner *,ElishDdrOwner *,
+    ElishApssWdk *,const ElishConfigVotes *,const ElishConfigService *);
+NTSTATUS ElishRetirePtBoardLocked(ElishPtBoard *);

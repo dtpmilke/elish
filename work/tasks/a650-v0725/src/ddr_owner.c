@@ -1,0 +1,154 @@
+#include "ddr_owner.h"
+
+#define MAX_DEMAND UINT64_C(1000000000000)
+#define MAX_FIELD 0x3fffu
+#define APPS_ACV 8u
+
+typedef struct { uint64_t average, peak; } Demand;
+static void add(Demand *dst, ElishDdrClient v)
+{
+    dst->average += v.average;
+    if (v.peak > dst->peak) dst->peak = v.peak;
+}
+
+static uint64_t div_hold(uint64_t x, uint64_t d)
+{
+    return x && x < d ? 1 : x / d;
+}
+
+static uint32_t cmd(uint64_t x, uint64_t y)
+{
+    if (x > MAX_FIELD) x = MAX_FIELD;
+    if (y > MAX_FIELD) y = MAX_FIELD;
+    return 0x40000000u | ((x || y) ? 0x20000000u : 0) | (uint32_t)(x << 14) | (uint32_t)y;
+}
+
+static int collect(const ElishDdrClient *v, size_t n, const ElishDdrClient *change,
+                   uint32_t other, uint32_t out[3])
+{
+    Demand ebi = {0}, llcc = {0};
+    unsigned seen = 0;
+    if (!v || n != ELISH_DDR_MAX || !out || other > MAX_FIELD || (other & APPS_ACV))
+        return ELISH_RPMH_INVALID;
+    for (size_t i = 0; i < n; ++i) {
+        ElishDdrClient row = change && change->id == v[i].id ? *change : v[i];
+        if (!row.id || row.id > ELISH_DDR_MAX || row.average > MAX_DEMAND || row.peak > MAX_DEMAND)
+            return ELISH_RPMH_INVALID;
+        unsigned bit = 1u << (row.id - 1);
+        if (seen & bit) return ELISH_RPMH_INVALID;
+        seen |= bit;
+        if (row.id != ELISH_DDR_OTHER_LLCC) add(&ebi, row);
+        if (row.id != ELISH_DDR_OTHER_EBI) add(&llcc, row);
+    }
+    out[0] = cmd(div_hold(ebi.average, 2700000), div_hold(ebi.peak * 4, 2700000));
+    out[1] = cmd(div_hold(llcc.average, 4000000), div_hold(llcc.peak * 4, 4000000));
+    out[2] = cmd(0, other | ((ebi.average || ebi.peak) ? APPS_ACV : 0));
+    return 0;
+}
+
+int elish_ddr_owner_values(const ElishDdrClient *v, size_t n, uint32_t other, uint32_t out[3])
+{
+    return collect(v, n, NULL, other, out);
+}
+
+int elish_ddr_owner_init(ElishDdrOwner *s, const ElishRpmhIo *io, const ElishDdrLock *lock,
+                         const ElishDdrClient *v, size_t n, const uint32_t applied[3])
+{
+    uint32_t values[3];
+    if (!s || !io || !io->claim || !io->read || !io->write || !io->finish || !io->order ||
+        !io->delay_us || !lock || !lock->enter || !lock->leave || !applied)
+        return ELISH_RPMH_INVALID;
+    if (s->enabled || s->armed || s->transaction.token) return ELISH_RPMH_BUSY;
+    uint32_t other = (applied[2] & MAX_FIELD) & ~APPS_ACV;
+    if (collect(v, n, NULL, other, values)) return ELISH_RPMH_INVALID;
+    for (size_t i = 0; i < 3; ++i)
+        if (values[i] != applied[i]) return ELISH_RPMH_INVALID;
+    for (size_t i = 0; i < n; ++i) s->clients[i] = v[i];
+    s->count = n;
+    s->acv_other = other;
+    s->io = *io;
+    s->lock = *lock;
+    s->enabled = 1;
+    return 0;
+}
+
+static int set_locked(ElishDdrOwner *s, uint64_t key, uint32_t id,
+                               uint64_t average, uint64_t peak, uint32_t other_acv)
+{
+    const ElishDdrClient req = {id, average, peak};
+    uint32_t values[3];
+    if (!s || !s->enabled || !key || key <= s->last_token || !id || id > ELISH_DDR_MAX ||
+        collect(s->clients, s->count, &req, other_acv, values))
+        return ELISH_RPMH_INVALID;
+    if (s->armed || s->transaction.token) return ELISH_RPMH_BUSY;
+    for (size_t i = 0; i < s->count; ++i) {
+        if (s->clients[i].id != id) continue;
+        if (s->clients[i].average == average && s->clients[i].peak == peak && s->acv_other == other_acv) {
+            s->last_token = key;
+            if (id == ELISH_DDR_GPU) s->gpu_confirmed = key;
+            return 0;
+        }
+        s->pending = req;
+        s->pending_other = other_acv;
+        s->changed = i;
+        s->armed = 1;
+        int result = elish_rpmh_ddr_start(&s->transaction, &s->io, key, values);
+        if (result && !s->transaction.token) s->armed = 0;
+        else s->last_token = key;
+        return result ? result : ELISH_DDR_PENDING;
+    }
+    return ELISH_RPMH_INVALID;
+}
+
+static int gpu_idle(const ElishDdrOwner *s)
+{
+    if (!s || !s->enabled || s->count != ELISH_DDR_MAX || s->armed ||
+        s->transaction.token || s->transaction.state != ELISH_RPMH_IDLE) return 0;
+    for (size_t i = 0; i < s->count; ++i)
+        if (s->clients[i].id == ELISH_DDR_GPU)
+            return !s->clients[i].average && !s->clients[i].peak;
+    return 0;
+}
+
+int elish_ddr_claim_gpu_locked(ElishDdrOwner *s, const void *owner)
+{
+    if (!owner || !gpu_idle(s) || s->gpu_owner || s->last_token >= UINT64_MAX-1)
+        return ELISH_RPMH_BUSY;
+    s->gpu_owner = owner;
+    return 0;
+}
+
+int elish_ddr_release_gpu_locked(ElishDdrOwner *s, const void *owner)
+{
+    if (!owner || !gpu_idle(s) || s->gpu_owner != owner) return ELISH_RPMH_BUSY;
+    s->gpu_owner = NULL;
+    return 0;
+}
+
+int elish_ddr_gpu_locked(ElishDdrOwner *s, const void *owner, uint64_t key, uint64_t peak)
+{
+    if (!s || !owner || s->gpu_owner != owner) return ELISH_RPMH_BUSY;
+    return set_locked(s, key, ELISH_DDR_GPU, 0, peak, s->acv_other);
+}
+
+int elish_ddr_owner_set_locked(ElishDdrOwner *s, uint64_t key, uint32_t id,
+                               uint64_t average, uint64_t peak, uint32_t other_acv)
+{
+    if (id == ELISH_DDR_GPU) return ELISH_RPMH_INVALID;
+    /* Preserve a final token for releasing a live GPU vote. */
+    if (s && s->gpu_owner && key == UINT64_MAX) return ELISH_RPMH_BUSY;
+    return set_locked(s, key, id, average, peak, other_acv);
+}
+
+int elish_ddr_owner_poll_locked(ElishDdrOwner *s, unsigned polls)
+{
+    if (!s || !s->enabled || !s->armed) return ELISH_RPMH_INVALID;
+    int result = elish_rpmh_ddr_poll(&s->transaction, polls);
+    if (result) return result;
+    s->clients[s->changed] = s->pending;
+    s->acv_other = s->pending_other;
+    if (s->pending.id == ELISH_DDR_GPU) s->gpu_confirmed = s->last_token;
+    s->armed = 0;
+    return 0;
+}
+

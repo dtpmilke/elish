@@ -1,0 +1,51 @@
+diff --git a/nvtbb.c.leakfix.orig b/nvtbb.c
+index 7473989..ce5b180 100644
+--- a/nvtbb.c.leakfix.orig
++++ b/nvtbb.c
+@@ -762,6 +762,19 @@ SendReport(PDEVICE_CONTEXT Ctx, const TOUCH_REPORT *Rep)
+ 
+ static UCHAR *gNvtFw;
+ static ULONG  gNvtFwSize;
++
++/* Освободить распакованную прошивку. Всегда обнуляем указатель: NvtUnpackFw выделяет
++   буфер заново без проверки gNvtFw, а EvtReleaseHardware вызывает это как страховку. */
++static VOID
++NvtFreeFw(VOID)
++{
++    if (gNvtFw != NULL) {
++        ExFreePoolWithTag(gNvtFw, 'bbtN');
++        gNvtFw = NULL;
++    }
++
++    gNvtFwSize = 0;
++}
+ #ifdef NVT_FIX_IDLEPOLL
+ static ULONG  gIdlePollMs = NVT_IDLE_POLL_MS;   /* переопределяется NvtIdlePollMs из ключа службы */
+ #endif
+@@ -803,6 +816,7 @@ NvtUnpackFw(ULONG Index)
+ 
+     if (Pos != Size || P != End) {
+         NvtLog("fw unpack failed at %u\r\n", Pos);
++        NvtFreeFw();
+         return FALSE;
+     }
+ 
+@@ -1336,6 +1350,7 @@ PollThread(PVOID Context)
+     NvtLog("poll stop: reports %u, bad frames %u\r\n", Reports, BadFrames);
+ 
+ out:
++    NvtFreeFw();
+     BbRestore();
+     PsTerminateSystemThread(STATUS_SUCCESS);
+ }
+@@ -1550,6 +1565,10 @@ EvtReleaseHardware(WDFDEVICE Device, WDFCMRESLIST Translated)
+         KeWaitForSingleObject(Ctx->Thread, Executive, KernelMode, FALSE, NULL);
+         ObDereferenceObject(Ctx->Thread);
+         Ctx->Thread = NULL;
++
++        /* Поток уже завершён и сам освободил буфер в out:; вызов идемпотентен (NULL-проверка)
++           и страхует ранние выходы, если поток не дошёл до out:. */
++        NvtFreeFw();
+     }
+ 
+     if (Ctx->TlmmVa != NULL) {

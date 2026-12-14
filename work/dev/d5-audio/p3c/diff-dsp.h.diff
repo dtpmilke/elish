@@ -1,0 +1,96 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\d5-audio\\p3b\\src\\dsp.h" "b/C:\\elish-pc\\work\\dev\\d5-audio\\p3c\\src\\dsp.h"
+index 51a989f..8297b66 100644
+--- "a/C:\\elish-pc\\work\\dev\\d5-audio\\p3b\\src\\dsp.h"
++++ "b/C:\\elish-pc\\work\\dev\\d5-audio\\p3c\\src\\dsp.h"
+@@ -638,6 +638,7 @@ static VOID DspPlayStart(PELISH_PLAT c, ULONG i)
+     WDFIOTARGET t = AmpOpen(c, i);
+     ULONG pre = 0, sts = 0, mb;
+     if (!t) { DspRes(c, i, L"PlayIo", 1); return; }
++    c->DspStopMask &= ~(1u << i);      /* [2] старт снимает маску «остановлен» */
+     c->AmpVolCur[i] = DspMuteReg;      /* DspPath ставит MUTE: ApplyVolumes после нас перепишет */
+     if (!DspPath(c, t, i) ||           /* DAC=0x32, RX1/2=ASPRX1/2, RX3=VMON, RX4=IMON, слоты */
+         !AmpUpd(c, t, CS35L41_SP_ENABLES, CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN,
+@@ -659,8 +660,18 @@ static VOID DspPlayStart(PELISH_PLAT c, ULONG i)
+         DspRes(c, i, L"MboxErr", c->DspMboxErr[i]);
+         goto out;
+     }
+-    AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_AMP_EN, CS35L41_AMP_EN);   /* [HDA :559] */
+-    DspGlobalEn(c, t, i, TRUE);        /* D1: GLOBAL_EN после AMP_EN [HDA play_done :573-577] */
++    /* [4] оба результата проверяем: без поднятого питания игра не идёт — счётчик ошибок
++     * и fallback-глушение этого усилителя (MUTE + AmpMode=MUTED: ApplyVolumes больше его
++     * не тронет [D2], монитор тоже пропустит). GLOBAL_EN при отказе AMP_EN не поднимаем. */
++    if (!AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_AMP_EN, CS35L41_AMP_EN) ||   /* [HDA :559] */
++        DspGlobalEn(c, t, i, TRUE)) {    /* D1: GLOBAL_EN после AMP_EN [HDA play_done :573-577] */
++        c->DspEnErr[i]++;
++        DspRes(c, i, L"EnErr", c->DspEnErr[i]);
++        AmpUpd(c, t, CS35L41_AMP_DIG_VOL_CTRL, CS35L41_AMP_PCM_VOL_MASK | CS35L41_AMP_SFT_RAMP_MASK, DspMuteReg);
++        c->AmpVolCur[i] = DspMuteReg;
++        c->AmpMode[i] = ELW_AM_MUTED;
++        goto out;
++    }
+     c->DspPlayStarts[i]++;
+     DspRes(c, i, L"PlayStarts", c->DspPlayStarts[i]);
+ out:
+@@ -673,9 +684,12 @@ out:
+  * be cleared first»]. D6: ответ mailbox проверяем (лог + счётчик), но стоп продолжаем. */
+ static VOID DspPlayStop(PELISH_PLAT c, ULONG i)
+ {
+-    WDFIOTARGET t = AmpOpen(c, i);
++    WDFIOTARGET t;
+     ULONG sts = 0, mb;
++    if (c->DspStopMask & (1u << i)) { DspRes(c, i, L"StopSkip", 1); return; }  /* [2] уже остановлен */
++    t = AmpOpen(c, i);
+     if (!t) { DspRes(c, i, L"PlayIo", 2); return; }
++    c->DspStopMask |= 1u << i;   /* [2] стоп закреплён: повторный Stop (Worker/монитор) пропустится */
+     AmpUpd(c, t, CS35L41_AMP_DIG_VOL_CTRL, CS35L41_AMP_PCM_VOL_MASK | CS35L41_AMP_SFT_RAMP_MASK, DspMuteReg);
+     c->AmpVolCur[i] = DspMuteReg;
+     DspGlobalEn(c, t, i, FALSE);       /* D1: GLOBAL_EN=0 + PDN_DONE + pdn_patch [HDA pause_start :592-593] */
+@@ -699,6 +713,27 @@ static VOID DspPlayStop(PELISH_PLAT c, ULONG i)
+     WdfObjectDelete(t);
+ }
+ 
++/* [3] мёртвый DSP (heartbeat/mbox не отвечают): PAUSE с опросами (10 × 1 мс) не шлём —
++ * сразу mute + GLOBAL_EN=0 + AMP_EN=0, без ожидания ответа [HDA pause_start :584-594 укороченно].
++ * В отличие от DspPlayStop: без DspMbox/VMON/release, стоп закрепляется той же маской. */
++static VOID DspQuickOff(PELISH_PLAT c, ULONG i)
++{
++    WDFIOTARGET t;
++    if (c->DspStopMask & (1u << i)) { DspRes(c, i, L"StopSkip", 2); return; }  /* [2] уже остановлен */
++    t = AmpOpen(c, i);
++    if (!t) { DspRes(c, i, L"PlayIo", 3); return; }
++    c->DspStopMask |= 1u << i;
++    AmpUpd(c, t, CS35L41_AMP_DIG_VOL_CTRL, CS35L41_AMP_PCM_VOL_MASK | CS35L41_AMP_SFT_RAMP_MASK, DspMuteReg);
++    c->AmpVolCur[i] = DspMuteReg;
++    AmpUpd(c, t, CS35L41_PWR_CTRL1, CS35L41_GLOBAL_EN, 0);   /* без ожидания PDN_DONE */
++    AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_AMP_EN, 0);
++    c->DspPlayStops[i]++;
++    DspRes(c, i, L"PlayStops", c->DspPlayStops[i]);
++    DspRes(c, i, L"QuickOff", 1);
++    WdfIoTargetClose(t);
++    WdfObjectDelete(t);
++}
++
+ /* выключение усилителя в DSP-режиме: PAUSE → power-down этапа 1 → CTRL_OVRRIDE → стоп ядра */
+ static VOID DspAmpDown(PELISH_PLAT c, ULONG i)
+ {
+@@ -967,10 +1002,17 @@ static VOID DspMonitor(PELISH_PLAT c)
+                 DspAmpDown(c, i);
+                 c->AmpMode[i] = ELW_AM_OFF;
+             } else {
+-                /* D3: вуфер с отказом DSP — полный стоп «как DspPlayStop» при AmpOn: mute →
+-                 * GLOBAL_EN=0 → AMP_EN=0 → PAUSE → VMON/IMON=0 → release [HDA pause_start/pause_done] */
++                /* D3: вуфер с отказом DSP: полный стоп «как DspPlayStop» — только при AmpOn и живом DSP;
++                 * мёртвый (heartbeat/mbox fail) — PAUSE не шлём (DspMbox ждал бы 10 опросов): сразу
++                 * mute + GLOBAL_EN=0 + AMP_EN=0 [HDA pause_start :584-594 укороченно]. Обе ветки
++                 * закрепляют стоп маской DspStopMask [2] — повторный Stop (Worker/монитор) пропускается. */
+                 c->AmpMode[i] = ELW_AM_MUTED;
+-                DspPlayStop(c, i);
++                if (c->AmpOn & (1u << i)) {
++                    if ((fault & (DSP_F_HB | DSP_F_IO)) || c->DspMboxErr[i])
++                        DspQuickOff(c, i);      /* DSP мёртв: без PAUSE */
++                    else
++                        DspPlayStop(c, i);      /* DSP отвечает: полный стоп */
++                }
+             }
+         }
+     }

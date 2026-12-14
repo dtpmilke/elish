@@ -1,0 +1,13 @@
+--- /mnt/c/elish-pc/work/tasks/soid-fix-20261112/AcpiTableUpdate.c.orig	2026-11-12 16:10:57.325743000 +0400
++++ /home/localuser/Mu-Silicium/Silicon/Qualcomm/KonaPkg/Library/AcpiTableUpdateLib/AcpiTableUpdate.c	2026-11-12 16:10:57.350413297 +0400
+@@ -60,6 +60,10 @@
+   }
+ 
+   mChipInfoProtocol->GetChipId       (mChipInfoProtocol, (EFIChipInfoIdType *)&SOID);
++  // elish: GetChipId() возвращает 0 (UNKNOWN) на этой прошивке, а ветки DSDT ждут Qualcomm chip id SM8250 = 0x164 (Android soc_id=356)
++  if (SOID == 0) {
++    SOID = 0x164;
++  }
+   mChipInfoProtocol->GetChipVersion  (mChipInfoProtocol, &SIDV);
+   mChipInfoProtocol->GetChipFamily   (mChipInfoProtocol, (EFIChipInfoFamilyType *)&SDFE);
+   mChipInfoProtocol->GetModemSupport (mChipInfoProtocol, (EFIChipInfoModemType *)&SIDM);

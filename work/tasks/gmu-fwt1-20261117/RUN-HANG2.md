@@ -1,0 +1,13 @@
+# HANG2 — bounded first-HANG page walk / IB
+
+Broker and integration independently ACCEPTED in kd-initial-review/HANG2-INTEGRATION-REVIEW.md (formal coordinator message received before arm). Builder26mock tests and reviewer8workspace integration cases passed. Before the new service boot, device was Android, signed baseline p1x/Start4/flush, HANG1 ended normally. No driver/firmware/UEFI/OS/feature change.
+
+HANG1 established first HANG with HFIcounter0, executing fence12/completed11(hex), requested/emitted/readbackTTBR0 matching and first incomplete IB29007d0000/485DWORDs. Old boot addresses are offline evidence only. Next question: contents/mappings of the corresponding IB in a NEW first-HANG generation. No mutation experiment is justified yet.
+
+Same source-verified direct breakpoint15@qcdx1b798 and preset-hang1.kd30commands. capture-hang2 first calls accepted capture-hang1(hostRAM), binds new files to boot/PC/HAddress/sourcehashes in exclusive capture-epoch.json, then invokes reviewed broker for at most25seconds/12physicalRAMpages. Broker must verify same stop/boot and captured files, 39-bit/4KiB format, executing batch/root/readback agreement; before EACH new physicalpage read require matching valid Active/nonzero-reference PFN output and recognized cache type. NonRAM/unknownformat/malformedoutput/deadline is safe optional abort; transportpending/bootchange is a held error. No MMIO, unknownphysicalpages, forced continuation or target/register writes. Preserve raw PFN replies, physicalpagebytes, derived addresses and explicit result manifest.
+
+ReadbackTTBR1/TCR are startup values; upperADAD is intentionally unwritten. No interpretation of missing data as invalidGPUmapping. GPU can continue during CPUstop, so interpretation must distinguish the latched executing fence from later GPU progress. Don't use old capture addresses or single-precomputed VA candidates. Unknown CP packet/preempt-generation => abort optional read.
+
+Build python prepare_hang2.py; check-script capture/observe/run; validate unchangedpreset30/0; offline broker tests with savedHANG1 and mockedtransport, especially nonRAM/PFNcache/8KJSONtruncation/staleboot/deadline gates. Independent code review required before live.
+
+Then known service cycle remote-early1.sh stage→Fresh run-hang2.ps1 -Tag hang2-20261118(no_debuggee only)→arm/BCDreadback/Start3flush/reboot→Androidcompleted1→temporarye3a1ea06. Observer captures firstHANG/SMMU and clears12+15 then separateg. Archive and cancel/end/flush→Android. If a capture error intentionally holds, coordinator alone resolves it without restarting KD. No unnecessary !stacks/!locks on shutdown.

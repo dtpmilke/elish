@@ -1,0 +1,2 @@
+Offline. Pinned firmware reservations: 3 sparse cached VA, dummy, HFI, log. python -B ../a650-provider-study/icache.py; .\run46.ps1; python -B bundle.py. Require ARM64, payload destination check, rejection of gaps and reverse drain on every map failure. Risk 1 incorrect reservation or partial firmware upload. No device or signing.
+Correct the ITCM sentinel to +0xd000 and test straddling a hole. Repeat .\tests\run-tests.ps1. Expect first ITCM block unchanged on rejection and present on success.

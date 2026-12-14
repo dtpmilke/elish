@@ -1,0 +1,20 @@
+diff --git orig/elishpcie.c src/elishpcie.c
+index 9c2ce6d..35b013b 100644
+--- orig/elishpcie.c
++++ src/elishpcie.c
+@@ -175,8 +175,14 @@ static VOID
+ GpioOut(ULONG N, ULONG Func, ULONG Pull, BOOLEAN High)
+ {
+     /* cfg: [1:0] pull, [5:2] func, [8:6] drive (0 = 2 мА), bit9 OE; io: bit1 out */
++    ULONG Cfg = (Pull & 3) | ((Func & 0xF) << 2) | (1u << 9);
++
++    /* WLAN_EN (GPIO20): Linux cnss_wlan_en_active — gpio, pull-up, drive 16 мА (0x3C3);
++     * inactive остаётся 0x201 (pull-down, 2 мА), как и было. Другие GPIO не трогаем. */
++    if (N == 20 && High) Cfg = 0x3C3u;
++
+     Wr(gTlmm, GPIO_IO(N), High ? 2 : 0);
+-    Wr(gTlmm, GPIO_CFG(N), (Pull & 3) | ((Func & 0xF) << 2) | (1u << 9));
++    Wr(gTlmm, GPIO_CFG(N), Cfg);
+     Wr(gTlmm, GPIO_IO(N), High ? 2 : 0);
+ }
+ 

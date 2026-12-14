@@ -1,0 +1,73 @@
+; elishpep.inf — Native Windows Processor PEP driver for Xiaomi Pad 5 Pro
+; (elish, Qualcomm SM8250-AC / Snapdragon 870, ARM64).
+;
+; Registers early in boot (StartType=0, Core Platform Extensions) so PoFx
+; accepts elishpep for ACPI processor devices before PPM initialization.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Prov%
+DriverVer   = 11/22/2026,1.0.0.0
+CatalogFile = elishpep.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Prov% = Std,NTarm64
+
+[Std.NTarm64]
+%ElishPep.DeviceDesc% = ElishPep, Root\ElishPep
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %ElishPep.DeviceDesc%
+
+[SourceDisksFiles]
+elishpep.sys = 1
+
+[ElishPep.NT]
+CopyFiles = ElishPep.Copy
+
+[ElishPep.Copy]
+elishpep.sys
+
+[ElishPep.NT.HW]
+AddReg = ElishPep.Hw
+
+[ElishPep.Hw]
+HKR,,DeviceCharacteristics,0x10001,0x0100
+HKR,,Security,,"D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+
+[ElishPep.NT.Services]
+AddService = elishpep,0x00000002,ElishPep.Service
+
+[ElishPep.Service]
+DisplayName    = %ElishPep.SvcDesc%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 1
+ServiceBinary  = %13%\elishpep.sys
+LoadOrderGroup = Boot Bus Extender
+AddReg         = ElishPep.ServiceParams
+
+[ElishPep.ServiceParams]
+HKR, Parameters, RegisterAsPep,      0x00010001, 1
+HKR, Parameters, EnableGuard,        0x00010001, 1
+HKR, Parameters, ThermEnable,        0x00010001, 1
+HKR, Parameters, UseDiscreteStates,  0x00010001, 1
+HKR, Parameters, EpssKeepalive,      0x00010001, 1
+HKR, Parameters, ForceEpssWrite,     0x00010001, 0
+HKR, Parameters, HandleLpi,          0x00010001, 0
+HKR, Parameters, VerboseDebug,       0x00010001, 1
+HKR, Parameters, SilverPerfScalePct, 0x00010001, 100
+HKR, Parameters, MaxLevelSilver,     0x00010001, 0xFFFFFFFF
+HKR, Parameters, MaxLevelGold,       0x00010001, 0xFFFFFFFF
+HKR, Parameters, MaxLevelPrime,      0x00010001, 0xFFFFFFFF
+
+[Strings]
+Prov = "elish"
+ElishPep.DeviceDesc = "elish Processor PEP (SM8250-AC)"
+ElishPep.SvcDesc = "elish Processor PEP Driver"

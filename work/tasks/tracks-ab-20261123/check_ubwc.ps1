@@ -1,0 +1,1 @@
+Select-String -Path 'C:\Windows\System32\DriverStore\FileRepository\qcdx8250.inf_arm64_a5505ccbf9897acf\*' -Pattern 'UBWCEnable' -EA SilentlyContinue | Select-Object Filename, LineNumber | Format-Table -AutoSize

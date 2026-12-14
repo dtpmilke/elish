@@ -1,0 +1,727 @@
+diff --git a/out/elishnt.round4.c b/src/elishnt.c
+index ab62b14..f711145 100644
+--- a/out/elishnt.round4.c
++++ b/src/elishnt.c
+@@ -104,12 +104,49 @@
+ #define RVA_PPM_PLATFORM_STATES         0x00E08AD0UL
+ #define RVA_PS_INITIAL_SYSTEM_PROCESS   0x00E08AA8UL  /* cross-check only */
+ #define RVA_GUID_LOW_POWER_EPOCH        0x000147C0UL  /* optional callback */
++#define RVA_PPM_IDLE_VETO_BIAS          0x00C091B8UL  /* round 5: BYTE */
++
++/* nt!PopFxSystemLatencyHint is deliberately NOT read in round 5.  The matching
++   PDB has no public or global record of that name, a raw string search of the
++   PDB finds nothing, and the only kd command that mentions it
++   (C:\kd\out-20261106-1844.log:142) dies on "Bad register error" before it is
++   evaluated.  There is therefore no PDB RVA and no live kd address/value to
++   prove.  Records print hint=na; no RVA is invented.  See REPORT.md §11. */
++
++/* _PPM_IDLE_STATES, reached as *(prcb + 0x1400): _KPRCB.PowerState is an
++   embedded _PROCESSOR_POWER_STATE at 0x1400 whose first member IdleStates is
++   the _PPM_IDLE_STATES* that ppm.c calls PState.  Offsets below are from the
++   PDB type stream (evidence\pdb-types.txt, lines cited in REPORT.md §11). */
++#define KPCR_PRCB_OFF                   0x00000980UL  /* _KPCR.Prcb (PDB) */
++#define PRCB_POWER_STATE_OFF            0x00001400UL  /* _KPRCB.PowerState */
++#define PRCB_NUMBER_OFF                 0x00000024UL  /* _KPRCB.Number */
++#define PPM_IDLE_STRICT_VETO_BIAS_OFF   0x00000010UL  /* PState+0x10, BYTE */
++#define PPM_IDLE_EXPECTED_IDLE_OFF      0x000002B0UL  /* PState+0x2B0, QWORD */
++#define PPM_IDLE_INTERRUPTIBLE_OFF      0x000002CBUL  /* PState+0x2CB, BYTE */
++#define PPM_IDLE_PLATFORM_IDLE_OFF      0x000002CCUL  /* PState+0x2CC, BYTE */
++#define PPM_IDLE_MENU_OFF               0x000003F8UL  /* Count (DWORD) */
++#define PPM_IDLE_MENU_ENTRIES_OFF       0x00000400UL  /* Entries (pointer) */
++#define PPM_MENU_ENTRY_STRIDE           0x00000018UL  /* sizeof entry = 24 */
++#define PPM_MENU_MAX                    16UL
+ 
+ #define PPM_STATE_ARRAY_OFF             0x00000080UL  /* _PPM_PLATFORM_STATES.State */
+ #define PPM_STATE_STRIDE                0x00000200UL
+ #define PPM_STATE_REFCOUNT_OFF          0x00000180UL  /* _PPM_PLATFORM_STATE.RefCount */
++#define PPM_STATE_LATENCY_OFF           0x00000008UL  /* DWORD */
++#define PPM_STATE_BREAKEVEN_OFF         0x0000000CUL  /* DWORD */
++#define PPM_STATE_PLATFORM_OFF          0x00000039UL  /* BYTE */
++#define PPM_STATE_ENABLED_OFF           0x0000003AUL  /* BYTE */
+ #define PPM_STATE_N                     3
+ 
++/* _PPM_PLATFORM_STATES.Accounting -> _PLATFORM_IDLE_ACCOUNTING.
++   Accounting->State[i] is at +0x28 + i*0x400; the selection statistics block
++   inside it is at +0x30, hence the ppm.c address +i*0x400+0x58. */
++#define PPM_ACCOUNTING_OFF              0x00000030UL  /* QWORD pointer */
++#define PPM_ACCOUNTING_STATE_OFF        0x00000028UL
++#define PPM_ACCOUNTING_STRIDE           0x00000400UL
++#define PPM_ACCOUNTING_SELSTATS_OFF     (PPM_ACCOUNTING_STATE_OFF + 0x00000030UL)
++#define PPM_ACCOUNTING_BYTES            0x00000040UL
++
+ #define EXPECTED_BUILD                  26100UL
+ /* The tablet was independently reported as 26100.4349 (UBR 0x10FD); the
+    original project doc named 4343 (0x10F7).  Both kernels have the same
+@@ -127,8 +164,9 @@ static const ULONG gAllowedUbr[] = { 4343UL, 4349UL };
+ #define RING_RECORDS                    4096UL
+ #define LOG_BUF_SIZE                    (96UL * 1024UL)
+ /* Text produced while sleep I/O is suppressed (diagnostics only; sample data
+-   is in the ring).  One sleep produces at most a couple of short lines. */
+-#define DEFER_BUF_SIZE                  1024UL
++   is in the ring).  One sleep produces at most a couple of short lines; 2 KiB
++   also fits the one-time "# read fail" lines for all round-5 fields. */
++#define DEFER_BUF_SIZE                  2048UL
+ #define LOG_DEFAULT_LINES               64UL
+ #define LOG_MAX_LINES                   256UL
+ #define DEFAULT_INTERVAL_MS             500UL
+@@ -161,6 +199,35 @@ static const GUID gDisplayStateGuid = {
+ /* types                                                               */
+ /* ------------------------------------------------------------------ */
+ 
++/* Round-5 observations.  Fields that are absent/failed are simply not set in
++   Fields; FormatRecord prints "na" for them and the failure is logged once. */
++#define OBS_VB      0x00000001UL
++#define OBS_SVB     0x00000002UL
++#define OBS_PIDLE   0x00000004UL
++#define OBS_EXP     0x00000008UL
++#define OBS_MENU    0x00000010UL
++#define OBS_ENT     0x00000020UL
++#define OBS_ACCT    0x00000040UL
++#define OBS_NEIGH   0x00000080UL
++#define OBS_CPU     0x00000100UL
++
++typedef struct _OBS {
++    ULONG Fields;                  /* OBS_* bits for values read this cycle */
++    ULONG Cpu;                     /* _KPRCB.Number of the PState CPU */
++    ULONG MenuCount;               /* CoordinatedMenu.Count, raw */
++    UCHAR Vb;                      /* nt!PpmIdleVetoBias */
++    UCHAR Svb;                     /* PState+0x10 */
++    UCHAR Pidle;                   /* PState+0x2CC */
++    UCHAR Intr;                    /* PState+0x2CB (Interruptible) */
++    UCHAR MenuN;                   /* entries captured, <= PPM_MENU_MAX */
++    UCHAR AcctN;                   /* accounting blocks captured */
++    UCHAR Reserved[2];
++    ULONG64 Exp;                   /* PState+0x2B0, 100 ns units */
++    UCHAR MenuValid[PPM_MENU_MAX];
++    ULONG MenuState[PPM_MENU_MAX];
++    UCHAR Acct[PPM_STATE_N][PPM_ACCOUNTING_BYTES];
++} OBS, *POBS;
++
+ typedef struct _VALUES {
+     ULONG Idx;
+     ULONG Mask;
+@@ -172,6 +239,7 @@ typedef struct _VALUES {
+     UCHAR Aoac;
+     UCHAR ValidRefs;
+     UCHAR Reserved[3];
++    OBS O;
+ } VALUES, *PVALUES;
+ 
+ #define SRC_START   1
+@@ -196,8 +264,32 @@ typedef struct _SAMPLE_REC {
+     UCHAR Valid;
+     UCHAR Reserved[2];
+     ULONG Aux;                 /* display state / low-power-epoch counter */
++    OBS O;                     /* round-5 optional observations */
+ } SAMPLE_REC, *PSAMPLE_REC;
+ 
++/* Optional round-5 fields.  A failure is latched in Ext->OptDisabled, so the
++   field is never read again; Ext->OptFailNew makes the one-line diagnostic
++   emitted exactly once, at a PASSIVE_LEVEL/display-safe point. */
++#define OPT_IDX_VB       0
++#define OPT_IDX_PSTATE   1
++#define OPT_IDX_SVB      2
++#define OPT_IDX_PIDLE    3
++#define OPT_IDX_INTR     4
++#define OPT_IDX_EXP      5
++#define OPT_IDX_MENU     6
++#define OPT_IDX_ENT      7
++#define OPT_IDX_ACCT     8
++#define OPT_IDX_STATIC   9
++#define OPT_COUNT        10
++
++typedef struct _PLAT_STATIC {
++    ULONG Latency;
++    ULONG BreakEven;
++    UCHAR Platform;
++    UCHAR Enabled;
++    UCHAR Have;                /* bit 1 latency, 2 breakeven, 4 platform, 8 enabled */
++} PLAT_STATIC;
++
+ typedef struct _EXT {
+     PDEVICE_OBJECT Self;
+     PDEVICE_OBJECT Lower;
+@@ -234,6 +326,14 @@ typedef struct _EXT {
+     VALUES Prev;
+     BOOLEAN HavePrev;
+ 
++    ULONG OptDisabled;         /* 1 << OPT_IDX_* latched failures */
++    ULONG OptLogged;           /* failures already written once */
++    ULONG OptFailNew;          /* failures not yet written */
++    ULONG64 OptAddr[OPT_COUNT];
++    BOOLEAN StaticTried;
++    UCHAR StaticN;
++    PLAT_STATIC Static[PPM_STATE_N];
++
+     char *LogBuf;
+     ULONG LogBufSize;
+     char DeferBuf[DEFER_BUF_SIZE];  /* text buffered while sleep I/O is suppressed */
+@@ -814,6 +914,7 @@ static const RVA_CHECK gRvaChecks[] = {
+     { RVA_POP_DEEP_SLEEP_IS_ENABLED,  sizeof(UCHAR),  "PopDeepSleepIsEnabled" },
+     { RVA_POP_PLATFORM_AOAC,          sizeof(UCHAR),  "PopPlatformAoAc" },
+     { RVA_PPM_PLATFORM_STATES,        sizeof(ULONG64),"PpmPlatformStates" },
++    { RVA_PPM_IDLE_VETO_BIAS,         sizeof(UCHAR),  "PpmIdleVetoBias" },
+     /* PsInitialSystemProcess and GUID_LOW_POWER_EPOCH are optional
+        (cross-check / optional callback); their own readers validate them. */
+ };
+@@ -837,6 +938,31 @@ static BOOLEAN CheckRvas(PEXT E, PULONG BadRva, const char **BadName)
+ /* value sampling                                                      */
+ /* ------------------------------------------------------------------ */
+ 
++static const char * const gOptNames[OPT_COUNT] = {
++    "PpmIdleVetoBias",          /* OPT_IDX_VB */
++    "PState",                   /* OPT_IDX_PSTATE (prcb/PowerState.IdleStates) */
++    "StrictVetoBias",           /* OPT_IDX_SVB */
++    "PlatformIdle",             /* OPT_IDX_PIDLE */
++    "Interruptible",            /* OPT_IDX_INTR */
++    "ExpectedIdleDuration",     /* OPT_IDX_EXP */
++    "CoordinatedMenu.Count",    /* OPT_IDX_MENU */
++    "CoordinatedMenu.Entries",  /* OPT_IDX_ENT */
++    "SelectionAccounting",      /* OPT_IDX_ACCT */
++    "PlatformStatics"           /* OPT_IDX_STATIC */
++};
++
++static VOID OptFail(PEXT E, ULONG Idx, ULONG64 Addr)
++{
++    ULONG Bit;
++
++    if (Idx >= OPT_COUNT) return;
++    Bit = 1UL << Idx;
++    if (E->OptDisabled & Bit) return;
++    E->OptDisabled |= Bit;
++    E->OptAddr[Idx] = Addr;
++    E->OptFailNew |= Bit;
++}
++
+ #define FAIL_IDX      1
+ #define FAIL_MASK     2
+ #define FAIL_PDC      3
+@@ -848,6 +974,204 @@ static BOOLEAN CheckRvas(PEXT E, PULONG BadRva, const char **BadName)
+ #define FAIL_SANITY   9
+ #define FAIL_REF_BASE 100
+ 
++/* Per-CPU _PPM_IDLE_STATES: *(prcb+0x1400) is
++   _PROCESSOR_POWER_STATE.IdleStates.  IRQL is raised to DISPATCH_LEVEL for
++   the PRCB/PState/field reads so the thread cannot migrate between them; all
++   reads are short and no blocking call is made at raised IRQL.  Diagnostics
++   are only latched here and written later by LogOptFails() at PASSIVE_LEVEL. */
++static BOOLEAN ReadPState(PEXT E, PVALUES V, PULONG64 PStateOut)
++{
++    KIRQL OldIrql, SavedIrql;
++    BOOLEAN Raised = FALSE;
++    ULONG64 Pcr = 0, Prcb = 0, PState = 0;
++    BOOLEAN PtrOk = FALSE;
++    UCHAR Svb = 0, Pidle = 0, Intr = 0;
++    ULONG Cpu = 0, Count = 0;
++    ULONG64 Exp = 0;
++    BOOLEAN SvbOk = FALSE, PidleOk = FALSE, IntrOk = FALSE;
++    BOOLEAN ExpOk = FALSE, CountOk = FALSE, CpuOk = FALSE;
++    ULONG Bit;
++
++    *PStateOut = 0;
++    if (E->OptDisabled & (1UL << OPT_IDX_PSTATE)) return FALSE;
++
++    OldIrql = KeGetCurrentIrql();
++    if (OldIrql < DISPATCH_LEVEL) {
++        KeRaiseIrql(DISPATCH_LEVEL, &SavedIrql);
++        Raised = TRUE;
++    }
++
++    Pcr = (ULONG64)(ULONG_PTR)KeGetPcr();
++    if (Pcr && IsKernelVa(Pcr) && (Pcr & 7) == 0 &&
++        SafeRead64(Pcr + KPCR_PRCB_OFF, &Prcb) &&
++        Prcb && IsKernelVa(Prcb) && (Prcb & 7) == 0) {
++        if (SafeRead64(Prcb + PRCB_POWER_STATE_OFF, &PState) &&
++            PState && IsKernelVa(PState) && (PState & 7) == 0 &&
++            MmIsAddressValid((PVOID)PState)) {
++            PtrOk = TRUE;
++            *PStateOut = PState;
++
++            CpuOk = SafeRead32(Prcb + PRCB_NUMBER_OFF, &Cpu);
++
++            if (!(E->OptDisabled & (1UL << OPT_IDX_SVB))) {
++                SvbOk = SafeRead8(PState + PPM_IDLE_STRICT_VETO_BIAS_OFF, &Svb);
++            }
++            if (!(E->OptDisabled & (1UL << OPT_IDX_PIDLE))) {
++                PidleOk = SafeRead8(PState + PPM_IDLE_PLATFORM_IDLE_OFF, &Pidle);
++            }
++            if (!(E->OptDisabled & (1UL << OPT_IDX_INTR))) {
++                IntrOk = SafeRead8(PState + PPM_IDLE_INTERRUPTIBLE_OFF, &Intr);
++            }
++            if (!(E->OptDisabled & (1UL << OPT_IDX_EXP))) {
++                ExpOk = SafeRead64(PState + PPM_IDLE_EXPECTED_IDLE_OFF, &Exp);
++            }
++            if (!(E->OptDisabled & (1UL << OPT_IDX_MENU))) {
++                CountOk = SafeRead32(PState + PPM_IDLE_MENU_OFF, &Count);
++            }
++        }
++    }
++    if (Raised) KeLowerIrql(SavedIrql);
++
++    if (!PtrOk) {
++        OptFail(E, OPT_IDX_PSTATE, Prcb ? (Prcb + PRCB_POWER_STATE_OFF) : 0);
++        return FALSE;
++    }
++
++    if (CpuOk) {
++        V->O.Cpu = Cpu;
++        V->O.Fields |= OBS_CPU;
++    }
++    if (SvbOk) {
++        V->O.Svb = Svb;
++        V->O.Fields |= OBS_SVB;
++    } else {
++        Bit = 1UL << OPT_IDX_SVB;
++        if (!(E->OptDisabled & Bit))
++            OptFail(E, OPT_IDX_SVB, PState + PPM_IDLE_STRICT_VETO_BIAS_OFF);
++    }
++    if (PidleOk) {
++        V->O.Pidle = Pidle;
++        V->O.Fields |= OBS_PIDLE;
++    } else {
++        Bit = 1UL << OPT_IDX_PIDLE;
++        if (!(E->OptDisabled & Bit))
++            OptFail(E, OPT_IDX_PIDLE, PState + PPM_IDLE_PLATFORM_IDLE_OFF);
++    }
++    if (IntrOk) {
++        V->O.Intr = Intr;
++        V->O.Fields |= OBS_NEIGH;
++    } else {
++        Bit = 1UL << OPT_IDX_INTR;
++        if (!(E->OptDisabled & Bit))
++            OptFail(E, OPT_IDX_INTR, PState + PPM_IDLE_INTERRUPTIBLE_OFF);
++    }
++    if (ExpOk) {
++        V->O.Exp = Exp;
++        V->O.Fields |= OBS_EXP;
++    } else {
++        Bit = 1UL << OPT_IDX_EXP;
++        if (!(E->OptDisabled & Bit))
++            OptFail(E, OPT_IDX_EXP, PState + PPM_IDLE_EXPECTED_IDLE_OFF);
++    }
++    if (CountOk) {
++        V->O.MenuCount = Count;
++        V->O.Fields |= OBS_MENU;
++    } else {
++        Bit = 1UL << OPT_IDX_MENU;
++        if (!(E->OptDisabled & Bit))
++            OptFail(E, OPT_IDX_MENU, PState + PPM_IDLE_MENU_OFF);
++    }
++    return TRUE;
++}
++
++static VOID ReadMenu(PEXT E, PVALUES V, ULONG64 PState)
++{
++    ULONG Count = 0, N, I;
++    ULONG64 Entries = 0;
++    UCHAR Valid;
++    ULONG State;
++
++    if (V->O.Fields & OBS_MENU) {
++        Count = V->O.MenuCount;
++    } else {
++        if (E->OptDisabled & (1UL << OPT_IDX_MENU)) return;
++        if (!SafeRead32(PState + PPM_IDLE_MENU_OFF, &Count)) {
++            OptFail(E, OPT_IDX_MENU, PState + PPM_IDLE_MENU_OFF);
++            return;
++        }
++        V->O.MenuCount = Count;
++        V->O.Fields |= OBS_MENU;
++    }
++
++    if (E->OptDisabled & (1UL << OPT_IDX_ENT)) return;
++    N = Count;
++    if (N > PPM_MENU_MAX) N = PPM_MENU_MAX;
++    if (N == 0) {
++        V->O.MenuN = 0;
++        V->O.Fields |= OBS_ENT;
++        return;
++    }
++    if (!SafeRead64(PState + PPM_IDLE_MENU_ENTRIES_OFF, &Entries) ||
++        !Entries || !IsKernelVa(Entries) || (Entries & 7) != 0) {
++        OptFail(E, OPT_IDX_ENT, PState + PPM_IDLE_MENU_ENTRIES_OFF);
++        return;
++    }
++    for (I = 0; I < N; ++I) {
++        ULONG64 A = Entries + (ULONG64)I * PPM_MENU_ENTRY_STRIDE;
++
++        if (!SafeRead8(A + 1, &Valid) || !SafeRead32(A + 4, &State)) {
++            V->O.MenuN = 0;
++            OptFail(E, OPT_IDX_ENT, A);
++            return;
++        }
++        V->O.MenuValid[I] = (UCHAR)(Valid ? 1 : 0);
++        V->O.MenuState[I] = State;
++    }
++    V->O.MenuN = (UCHAR)N;
++    V->O.Fields |= OBS_ENT;
++}
++
++static VOID ReadAccounting(PEXT E, PVALUES V, ULONG64 P)
++{
++    ULONG64 Acct = 0, A;
++    ULONG N, I;
++
++    if (E->OptDisabled & (1UL << OPT_IDX_ACCT)) return;
++    if (!SafeRead64(P + PPM_ACCOUNTING_OFF, &Acct) ||
++        !Acct || !IsKernelVa(Acct) || (Acct & 7) != 0) {
++        OptFail(E, OPT_IDX_ACCT, P + PPM_ACCOUNTING_OFF);
++        return;
++    }
++    N = V->StateCount;
++    if (N > PPM_STATE_N) N = PPM_STATE_N;
++    for (I = 0; I < N; ++I) {
++        A = Acct + (ULONG64)I * PPM_ACCOUNTING_STRIDE +
++            PPM_ACCOUNTING_SELSTATS_OFF;
++        if (!SafeReadBytes(A, V->O.Acct[I], PPM_ACCOUNTING_BYTES)) {
++            RtlZeroMemory(V->O.Acct, sizeof(V->O.Acct));
++            OptFail(E, OPT_IDX_ACCT, A);
++            return;
++        }
++    }
++    V->O.AcctN = (UCHAR)N;
++    V->O.Fields |= OBS_ACCT;
++}
++
++static VOID ReadOptionals(PEXT E, PVALUES V, ULONG64 P)
++{
++    ULONG64 PState = 0;
++
++    if (!(E->OptDisabled & (1UL << OPT_IDX_VB))) {
++        if (SafeRead8(E->NtBase + RVA_PPM_IDLE_VETO_BIAS, &V->O.Vb)) {
++            V->O.Fields |= OBS_VB;
++        } else {
++            OptFail(E, OPT_IDX_VB, E->NtBase + RVA_PPM_IDLE_VETO_BIAS);
++        }
++    }
++    if (ReadPState(E, V, &PState)) ReadMenu(E, V, PState);
++    ReadAccounting(E, V, P);
++}
++
+ static BOOLEAN ReadValues(PEXT E, PVALUES V, PULONG FailId, PULONG64 FailAddr)
+ {
+     ULONG64 Base = E->NtBase;
+@@ -925,6 +1249,11 @@ static BOOLEAN ReadValues(PEXT E, PVALUES V, PULONG FailId, PULONG64 FailAddr)
+         }
+         V->ValidRefs |= (UCHAR)(1U << I);
+     }
++
++    /* Round 5: best-effort, read-only extras.  A failure here is latched and
++       never makes ReadValues() fail; the established mandatory contract is
++       unchanged. */
++    ReadOptionals(E, V, P);
+     return TRUE;
+ }
+ 
+@@ -943,6 +1272,24 @@ static ULONG DiffValues(const VALUES *A, const VALUES *B)
+     for (I = 0; I < PPM_STATE_N; ++I) {
+         if (A->Ref[I] != B->Ref[I]) M |= (0x00000100UL << I);
+     }
++
++    if (A->O.Vb != B->O.Vb) M |= 0x00010000UL;
++    if (A->O.Svb != B->O.Svb) M |= 0x00020000UL;
++    if (A->O.Pidle != B->O.Pidle) M |= 0x00040000UL;
++    if (A->O.Intr != B->O.Intr) M |= 0x00080000UL;
++    if (A->O.Exp != B->O.Exp) M |= 0x00100000UL;
++    if (A->O.MenuCount != B->O.MenuCount) M |= 0x00200000UL;
++    if (A->O.MenuN != B->O.MenuN) M |= 0x00400000UL;
++    if (A->O.AcctN != B->O.AcctN) M |= 0x00800000UL;
++    if (RtlCompareMemory(A->O.MenuValid, B->O.MenuValid,
++                         sizeof(A->O.MenuValid)) != sizeof(A->O.MenuValid))
++        M |= 0x01000000UL;
++    if (RtlCompareMemory(A->O.MenuState, B->O.MenuState,
++                         sizeof(A->O.MenuState)) != sizeof(A->O.MenuState))
++        M |= 0x02000000UL;
++    if (RtlCompareMemory(A->O.Acct, B->O.Acct,
++                         sizeof(A->O.Acct)) != sizeof(A->O.Acct))
++        M |= 0x04000000UL;
+     return M;
+ }
+ 
+@@ -971,6 +1318,7 @@ static VOID AppendRecord(PEXT E, const VALUES *V, UCHAR Src, ULONG Aux,
+     R->Src = Src;
+     R->Valid = (UCHAR)(V->ValidRefs == 0x7 ? 1 : 0);
+     R->Aux = Aux;
++    R->O = V->O;
+ }
+ 
+ /* Snapshot of the fields DiffValues() compares from the newest ring record.
+@@ -992,6 +1340,7 @@ static BOOLEAN LastRecordValues(PEXT E, PVALUES V)
+     V->Engaged = R->Engaged;
+     V->Enabled = R->Enabled;
+     V->Aoac = R->Aoac;
++    V->O = R->O;
+     return TRUE;
+ }
+ 
+@@ -1067,6 +1416,8 @@ static BOOLEAN LogWrite(PEXT E, const char *Text, ULONG Len, BOOLEAN Flush)
+ 
+ static VOID FormatRecord(PSB B, const SAMPLE_REC *R)
+ {
++    ULONG I, J;
++
+     SbStr(B, "T=");
+     SbTime(B, &R->Time);
+     SbStr(B, " idx=");
+@@ -1089,6 +1440,56 @@ static VOID FormatRecord(PSB B, const SAMPLE_REC *R)
+     SbHex(B, R->Ref[1], 8);
+     SbStr(B, " ref2=0x");
+     SbHex(B, R->Ref[2], 8);
++
++    SbStr(B, " vb=");
++    if (R->O.Fields & OBS_VB) SbU64(B, R->O.Vb); else SbStr(B, "na");
++    SbStr(B, " svb=");
++    if (R->O.Fields & OBS_SVB) SbU64(B, R->O.Svb); else SbStr(B, "na");
++    SbStr(B, " pidle=");
++    if (R->O.Fields & OBS_PIDLE) SbU64(B, R->O.Pidle); else SbStr(B, "na");
++    SbStr(B, " intr=");
++    if (R->O.Fields & OBS_NEIGH) SbU64(B, R->O.Intr); else SbStr(B, "na");
++    SbStr(B, " exp=");
++    if (R->O.Fields & OBS_EXP) {
++        SbStr(B, "0x");
++        SbHex(B, R->O.Exp, 16);
++    } else {
++        SbStr(B, "na");
++    }
++    /* nt!PopFxSystemLatencyHint has no PDB record and no live kd value; see
++       the RVA block above.  Never read an unproven address. */
++    SbStr(B, " hint=na");
++    SbStr(B, " menu=");
++    if (R->O.Fields & OBS_MENU) SbU64(B, R->O.MenuCount); else SbStr(B, "na");
++    SbStr(B, " ent=[");
++    if (R->O.Fields & OBS_ENT) {
++        for (I = 0; I < R->O.MenuN; ++I) {
++            if (I) SbCh(B, ',');
++            SbU64(B, R->O.MenuState[I]);
++            SbCh(B, ':');
++            SbU64(B, R->O.MenuValid[I] ? 1 : 0);
++        }
++    } else {
++        SbStr(B, "na");
++    }
++    SbCh(B, ']');
++    SbStr(B, " cpu=");
++    if (R->O.Fields & OBS_CPU) SbU64(B, R->O.Cpu); else SbStr(B, "na");
++    if (R->O.Fields & OBS_ACCT) {
++        for (I = 0; I < R->O.AcctN; ++I) {
++            SbStr(B, " acct");
++            SbU64(B, I);
++            SbStr(B, "=[");
++            for (J = 0; J < PPM_ACCOUNTING_BYTES / 4; ++J) {
++                ULONG W;
++                RtlCopyMemory(&W, &R->O.Acct[I][J * 4], sizeof(W));
++                if (J) SbCh(B, ' ');
++                SbHex(B, W, 8);
++            }
++            SbCh(B, ']');
++        }
++    }
++
+     SbStr(B, " qpc=0x");
+     SbHex(B, (ULONG64)R->Qpc.QuadPart, 16);
+     if (R->Src == SRC_START) {
+@@ -1286,6 +1687,35 @@ static VOID LogSleepReadFail(PEXT E, ULONG FailId, ULONG64 FailAddr,
+     LogWrite(E, B.Buf, B.Len, TRUE);
+ }
+ 
++/* Emit one line for every optional read that failed for the first time.
++   Called at PASSIVE_LEVEL only, after ReadPState() has lowered IRQL.  While
++   the display is off LogWrite() defers the line in memory, so this preserves
++   the no-file-IO sleep contract. */
++static VOID LogOptFails(PEXT E, const LARGE_INTEGER *Now)
++{
++    ULONG I, Pending;
++
++    Pending = E->OptFailNew & ~E->OptLogged;
++    for (I = 0; I < OPT_COUNT; ++I) {
++        ULONG Bit = 1UL << I;
++        SB B;
++
++        if (!(Pending & Bit)) continue;
++        if (!E->LogBuf) break;
++        SbInit(&B, E->LogBuf, E->LogBufSize);
++        SbStr(&B, "# elishnt read fail ");
++        SbStr(&B, gOptNames[I]);
++        SbStr(&B, " addr=0x");
++        SbHex(&B, E->OptAddr[I], 16);
++        SbStr(&B, " at T=");
++        SbTime(&B, Now);
++        SbCh(&B, '\n');
++        LogWrite(E, B.Buf, B.Len, TRUE);
++        E->OptLogged |= Bit;
++    }
++    E->OptFailNew = 0;
++}
++
+ /* Read all values; on any failure (including the UBR-independent sanity
+    check) write the diagnostic, force it to disk and tell the caller to
+    stop. */
+@@ -1294,7 +1724,11 @@ static BOOLEAN ReadOrLog(PEXT E, PVALUES V, const LARGE_INTEGER *Now)
+     ULONG FailId = 0;
+     ULONG64 FailAddr = 0;
+ 
+-    if (ReadValues(E, V, &FailId, &FailAddr)) return TRUE;
++    if (ReadValues(E, V, &FailId, &FailAddr)) {
++        LogOptFails(E, Now);
++        return TRUE;
++    }
++    LogOptFails(E, Now);
+     LogReadError(E, FailId, FailAddr, Now);
+     FlushLog(E, TRUE);
+     E->LastFlush = *Now;
+@@ -1416,8 +1850,11 @@ static VOID ThreadProc(PVOID Context)
+             ULONG FailId = 0;
+             ULONG64 FailAddr = 0;
+             VALUES Last;
++            BOOLEAN ReadOk;
+ 
+-            if (!ReadValues(E, &V, &FailId, &FailAddr)) {
++            ReadOk = ReadValues(E, &V, &FailId, &FailAddr);
++            LogOptFails(E, &Now);
++            if (!ReadOk) {
+                 E->SleepReadFailed = TRUE;
+                 LogSleepReadFail(E, FailId, FailAddr, &Now);
+             } else {
+@@ -1550,6 +1987,99 @@ static VOID ReleaseResources(PEXT E)
+     E->DeferBuf[0] = 0;
+ }
+ 
++/* Platform-state Latency/BreakEven/Platform/Enabled are static after boot:
++   read once in Start() and print a separate "# static ..." line. */
++static VOID ReadPlatformStatics(PEXT E, ULONG StateCount)
++{
++    ULONG64 P = 0;
++    ULONG N, I;
++
++    if (E->StaticTried) return;
++    E->StaticTried = TRUE;
++    E->StaticN = 0;
++    if (!SafeRead64(E->NtBase + RVA_PPM_PLATFORM_STATES, &P) ||
++        !P || !IsKernelVa(P) || (P & 7) != 0 ||
++        !MmIsAddressValid((PVOID)P)) {
++        OptFail(E, OPT_IDX_STATIC, E->NtBase + RVA_PPM_PLATFORM_STATES);
++        return;
++    }
++    N = StateCount;
++    if (N > PPM_STATE_N) N = PPM_STATE_N;
++    E->StaticN = (UCHAR)N;
++    for (I = 0; I < N; ++I) {
++        ULONG64 A = P + PPM_STATE_ARRAY_OFF +
++                    (ULONG64)I * PPM_STATE_STRIDE;
++
++        if (SafeRead32(A + PPM_STATE_LATENCY_OFF,
++                       &E->Static[I].Latency))
++            E->Static[I].Have |= 0x1;
++        else
++            OptFail(E, OPT_IDX_STATIC, A + PPM_STATE_LATENCY_OFF);
++        if (SafeRead32(A + PPM_STATE_BREAKEVEN_OFF,
++                       &E->Static[I].BreakEven))
++            E->Static[I].Have |= 0x2;
++        else
++            OptFail(E, OPT_IDX_STATIC, A + PPM_STATE_BREAKEVEN_OFF);
++        if (SafeRead8(A + PPM_STATE_PLATFORM_OFF,
++                      &E->Static[I].Platform))
++            E->Static[I].Have |= 0x4;
++        else
++            OptFail(E, OPT_IDX_STATIC, A + PPM_STATE_PLATFORM_OFF);
++        if (SafeRead8(A + PPM_STATE_ENABLED_OFF,
++                      &E->Static[I].Enabled))
++            E->Static[I].Have |= 0x8;
++        else
++            OptFail(E, OPT_IDX_STATIC, A + PPM_STATE_ENABLED_OFF);
++    }
++}
++
++static VOID LogStaticLine(PEXT E)
++{
++    SB B;
++    ULONG I;
++
++    if (!E->LogBuf) return;
++    SbInit(&B, E->LogBuf, E->LogBufSize);
++    SbStr(&B, "# static cnt=");
++    SbU64(&B, E->StaticN);
++    for (I = 0; I < PPM_STATE_N; ++I) {
++        SbStr(&B, " lat");
++        SbU64(&B, I);
++        SbCh(&B, '=');
++        if (E->Static[I].Have & 0x1) {
++            SbStr(&B, "0x");
++            SbHex(&B, E->Static[I].Latency, 8);
++        } else {
++            SbStr(&B, "na");
++        }
++        SbStr(&B, " be");
++        SbU64(&B, I);
++        SbCh(&B, '=');
++        if (E->Static[I].Have & 0x2) {
++            SbStr(&B, "0x");
++            SbHex(&B, E->Static[I].BreakEven, 8);
++        } else {
++            SbStr(&B, "na");
++        }
++        SbStr(&B, " pl");
++        SbU64(&B, I);
++        SbCh(&B, '=');
++        if (E->Static[I].Have & 0x4)
++            SbU64(&B, E->Static[I].Platform);
++        else
++            SbStr(&B, "na");
++        SbStr(&B, " en");
++        SbU64(&B, I);
++        SbCh(&B, '=');
++        if (E->Static[I].Have & 0x8)
++            SbU64(&B, E->Static[I].Enabled);
++        else
++            SbStr(&B, "na");
++    }
++    SbCh(&B, '\n');
++    LogWrite(E, B.Buf, B.Len, TRUE);
++}
++
+ static VOID LogStartHeader(PEXT E)
+ {
+     SB B;
+@@ -1592,6 +2122,9 @@ static VOID LogStartHeader(PEXT E)
+     SbHex(&B, RVA_POP_PLATFORM_AOAC, 8);
+     SbStr(&B, " states=0x");
+     SbHex(&B, RVA_PPM_PLATFORM_STATES, 8);
++    SbStr(&B, " veto=0x");
++    SbHex(&B, RVA_PPM_IDLE_VETO_BIAS, 8);
++    SbStr(&B, " hint=na");
+     SbCh(&B, '\n');
+     LogWrite(E, B.Buf, B.Len, TRUE);
+ }
+@@ -1660,6 +2193,13 @@ static NTSTATUS Start(PEXT E)
+     E->WriteSeq = 0;
+     E->FlushedSeq = 0;
+     E->HavePrev = FALSE;
++    E->OptDisabled = 0;
++    E->OptLogged = 0;
++    E->OptFailNew = 0;
++    RtlZeroMemory(E->OptAddr, sizeof(E->OptAddr));
++    E->StaticTried = FALSE;
++    E->StaticN = 0;
++    RtlZeroMemory(E->Static, sizeof(E->Static));
+     E->GuardArmed = FALSE;
+     E->FirstCycleOk = FALSE;
+     E->ImageOk = FALSE;
+@@ -1814,6 +2354,9 @@ static NTSTATUS Start(PEXT E)
+     E->Prev = V;
+     E->HavePrev = TRUE;
+ 
++    /* Static platform-state fields: one read here, one "# static" line. */
++    ReadPlatformStatics(E, V.StateCount);
++
+     /* The first cycle completed: it is now safe to disarm the guard. */
+     St = RegSetDword(E->ParamsKey, L"Guard", 0);
+     if (NT_SUCCESS(St)) St = ZwFlushKey(E->ParamsKey);
+@@ -1828,6 +2371,8 @@ static NTSTATUS Start(PEXT E)
+     /* Header and the first record go to disk before the thread can add
+        anything, so the journal always starts with the start block. */
+     LogStartHeader(E);
++    LogStaticLine(E);
++    LogOptFails(E, &Now);
+     FlushLog(E, TRUE);
+     E->LastFlush = Now;
+ 

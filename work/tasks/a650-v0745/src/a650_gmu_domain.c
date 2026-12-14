@@ -1,0 +1,110 @@
+#include "a650_gmu_domain.h"
+#include "a650_hfi.h"
+
+static BOOLEAN UncachedRange(ULONG iova, ULONG bytes)
+{
+    return iova >= ELISH_GMU_UNCACHED_START && iova <= ELISH_GMU_UNCACHED_END - bytes &&
+           !(iova & (ELISH_GMU_PAGE_BYTES - 1));
+}
+
+BOOLEAN ElishValidateGmuBootIovas(ULONG hfi_iova, ULONG log_iova)
+{
+    return UncachedRange(hfi_iova, ELISH_HFI_BYTES) && UncachedRange(log_iova, ELISH_GMU_LOG_BYTES) &&
+           (hfi_iova >= log_iova + ELISH_GMU_LOG_BYTES || log_iova >= hfi_iova + ELISH_HFI_BYTES);
+}
+
+BOOLEAN ElishValidateGmuDomainOps(const ElishA650GmuDomainOps *ops)
+{
+    return ops && ops->stream_id == ELISH_GMU_KERNEL_SID && ops->context_bank == ELISH_GMU_KERNEL_CB &&
+           ops->map_fixed && ops->unmap_sync && ops->sync;
+}
+
+/* NT_SUCCESS also accepts STATUS_TIMEOUT and STATUS_PENDING. Neither
+   establishes that the hardware can see a mapping or has stopped using it. */
+static NTSTATUS CompletedOperation(NTSTATUS status)
+{
+    if (status == STATUS_TIMEOUT)
+        return STATUS_IO_TIMEOUT;
+    if (status != STATUS_SUCCESS && NT_SUCCESS(status))
+        return STATUS_INVALID_DEVICE_STATE;
+    return status;
+}
+
+static BOOLEAN ValidView(PVOID const *views, const SIZE_T *lengths, ULONG index)
+{
+    const ULONG_PTR current = (ULONG_PTR)views[index];
+    if (!current || (current & (sizeof(ULONG) - 1)) || current > MAXULONG_PTR - lengths[index])
+        return FALSE;
+    for (ULONG i = 0; i < index; ++i) {
+        const ULONG_PTR previous = (ULONG_PTR)views[i];
+        if (current < previous + lengths[i] && previous < current + lengths[index])
+            return FALSE;
+    }
+    return TRUE;
+}
+
+NTSTATUS ElishReleaseGmuDomain(ElishA650GmuDomainMemory *memory)
+{
+    if (!memory)
+        return STATUS_INVALID_PARAMETER;
+    if (memory->count > RTL_NUMBER_OF(memory->owner) || (memory->count && !memory->ops.unmap_sync))
+        return STATUS_INVALID_DEVICE_STATE;
+    RtlZeroMemory(&memory->boot, sizeof(memory->boot));
+    while (memory->count) {
+        const ULONG last = memory->count - 1;
+        const NTSTATUS status = CompletedOperation(memory->ops.unmap_sync(memory->ops.context, memory->owner[last]));
+        if (status != STATUS_SUCCESS)
+            return status;
+        memory->owner[last] = NULL;
+        memory->count = last;
+    }
+    RtlZeroMemory(&memory->ops, sizeof(memory->ops));
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ElishPrepareGmuDomain(const ElishA650GmuDomainOps *ops, ULONG hfi_iova, ULONG log_iova,
+                              ElishA650GmuDomainMemory *memory)
+{
+    if (!memory)
+        return STATUS_INVALID_PARAMETER;
+    if (memory->count)
+        return STATUS_INVALID_DEVICE_STATE;
+    if (!ElishValidateGmuDomainOps(ops) ||
+        !ElishValidateGmuBootIovas(hfi_iova, log_iova))
+        return STATUS_INVALID_PARAMETER;
+
+    const ULONG addresses[] = {ELISH_GMU_ICACHE_IOVA, ELISH_GMU_DUMMY_IOVA, hfi_iova, log_iova};
+    const SIZE_T lengths[] = {ELISH_GMU_ICACHE_BYTES, ELISH_GMU_PAGE_BYTES,
+                              ELISH_HFI_BYTES, ELISH_GMU_LOG_BYTES};
+    PVOID cpu[RTL_NUMBER_OF(addresses)] = {0};
+    memory->ops = *ops;
+    NTSTATUS status = STATUS_SUCCESS;
+    for (ULONG i = 0; i < RTL_NUMBER_OF(addresses); ++i) {
+        PVOID owner = NULL;
+        status = CompletedOperation(ops->map_fixed(ops->context, addresses[i], lengths[i], &cpu[i], &owner));
+        if (owner)
+            memory->owner[memory->count++] = owner;
+        if (!NT_SUCCESS(status))
+            break;
+        if (!owner || !ValidView(cpu, lengths, i)) {
+            status = STATUS_DEVICE_CONFIGURATION_ERROR;
+            break;
+        }
+    }
+
+    if (NT_SUCCESS(status)) {
+        /* Validate all four views before zeroing even the first byte. */
+        for (ULONG i = 0; i < RTL_NUMBER_OF(cpu); ++i)
+            RtlZeroMemory(cpu[i], lengths[i]);
+        KeMemoryBarrier();
+        status = CompletedOperation(ops->sync(ops->context));
+    }
+    if (!NT_SUCCESS(status)) {
+        const NTSTATUS cleanup = ElishReleaseGmuDomain(memory);
+        return NT_SUCCESS(cleanup) ? status : cleanup;
+    }
+
+    const ElishA650GmuBootMemory boot = {cpu[0], lengths[0], cpu[2], lengths[2], hfi_iova, log_iova};
+    memory->boot = boot;
+    return STATUS_SUCCESS;
+}

@@ -1,0 +1,127 @@
+diff --git a/out/elishnt.round5.c b/src/elishnt.c
+index f711145..155a683 100644
+--- a/out/elishnt.round5.c
++++ b/src/elishnt.c
+@@ -115,9 +115,12 @@
+ 
+ /* _PPM_IDLE_STATES, reached as *(prcb + 0x1400): _KPRCB.PowerState is an
+    embedded _PROCESSOR_POWER_STATE at 0x1400 whose first member IdleStates is
+-   the _PPM_IDLE_STATES* that ppm.c calls PState.  Offsets below are from the
+-   PDB type stream (evidence\pdb-types.txt, lines cited in REPORT.md §11). */
+-#define KPCR_PRCB_OFF                   0x00000980UL  /* _KPCR.Prcb (PDB) */
++   the _PPM_IDLE_STATES* that ppm.c calls PState.  Here "prcb" is the ADDRESS
++   of the current _KPRCB, i.e. _KPCR + 0x980: _KPCR.Prcb is an embedded
++   _KPRCB structure, not a pointer (round 6; PDB member type 0x1335 is the
++   _KPRCB struct at pdb-types.txt:11541).  This is exactly kd's @$prcb.
++   Offsets below are from the PDB type stream (lines cited in REPORT.md §11). */
++#define KPCR_PRCB_OFF                   0x00000980UL  /* _KPCR.Prcb: embedded _KPRCB at KPCR+0x980 */
+ #define PRCB_POWER_STATE_OFF            0x00001400UL  /* _KPRCB.PowerState */
+ #define PRCB_NUMBER_OFF                 0x00000024UL  /* _KPRCB.Number */
+ #define PPM_IDLE_STRICT_VETO_BIAS_OFF   0x00000010UL  /* PState+0x10, BYTE */
+@@ -249,6 +252,16 @@ typedef struct _VALUES {
+ #define SRC_DISPLAY2 5
+ #define SRC_SLEEPTICK 6
+ 
++/* Round 6: DiffValues() modes.  While the display is on,
++   Constraints.ExpectedIdleDuration and the selection-accounting block change
++   on almost every 500 ms sample, so they are not allowed to create records of
++   their own (DIFF_STABLE).  Their current values are still copied into every
++   record that is written for another reason.  A sleep tick is rare (one read
++   per 30 s) and is the only thing journaled then, so it compares every field,
++   accounting included (DIFF_ALL). */
++#define DIFF_STABLE     0
++#define DIFF_ALL        1
++
+ typedef struct _SAMPLE_REC {
+     LARGE_INTEGER Time;
+     LARGE_INTEGER Qpc;
+@@ -975,10 +988,12 @@ static VOID OptFail(PEXT E, ULONG Idx, ULONG64 Addr)
+ #define FAIL_REF_BASE 100
+ 
+ /* Per-CPU _PPM_IDLE_STATES: *(prcb+0x1400) is
+-   _PROCESSOR_POWER_STATE.IdleStates.  IRQL is raised to DISPATCH_LEVEL for
+-   the PRCB/PState/field reads so the thread cannot migrate between them; all
+-   reads are short and no blocking call is made at raised IRQL.  Diagnostics
+-   are only latched here and written later by LogOptFails() at PASSIVE_LEVEL. */
++   _PROCESSOR_POWER_STATE.IdleStates.  "prcb" is KPCR+0x980, the address of
++   the embedded _KPRCB (not a pointer fetched from PCR+0x980).  IRQL is raised
++   to DISPATCH_LEVEL for the PRCB/PState/field reads so the thread cannot
++   migrate between them; all reads are short and no blocking call is made at
++   raised IRQL.  Diagnostics are only latched here and written later by
++   LogOptFails() at PASSIVE_LEVEL. */
+ static BOOLEAN ReadPState(PEXT E, PVALUES V, PULONG64 PStateOut)
+ {
+     KIRQL OldIrql, SavedIrql;
+@@ -1002,10 +1017,14 @@ static BOOLEAN ReadPState(PEXT E, PVALUES V, PULONG64 PStateOut)
+     }
+ 
+     Pcr = (ULONG64)(ULONG_PTR)KeGetPcr();
+-    if (Pcr && IsKernelVa(Pcr) && (Pcr & 7) == 0 &&
+-        SafeRead64(Pcr + KPCR_PRCB_OFF, &Prcb) &&
+-        Prcb && IsKernelVa(Prcb) && (Prcb & 7) == 0) {
+-        if (SafeRead64(Prcb + PRCB_POWER_STATE_OFF, &PState) &&
++    if (Pcr && IsKernelVa(Pcr) && (Pcr & 7) == 0) {
++        /* _KPCR.Prcb (+0x980) is an embedded _KPRCB, not a pointer, so the
++           PRCB address is KPCR+0x980 itself; do NOT dereference PCR+0x980.
++           kd's @$prcb yields this same address. */
++        Prcb = Pcr + KPCR_PRCB_OFF;
++        if (IsKernelVa(Prcb) && (Prcb & 7) == 0 &&
++            MmIsAddressValid((PVOID)Prcb) &&
++            SafeRead64(Prcb + PRCB_POWER_STATE_OFF, &PState) &&
+             PState && IsKernelVa(PState) && (PState & 7) == 0 &&
+             MmIsAddressValid((PVOID)PState)) {
+             PtrOk = TRUE;
+@@ -1257,7 +1276,13 @@ static BOOLEAN ReadValues(PEXT E, PVALUES V, PULONG FailId, PULONG64 FailAddr)
+     return TRUE;
+ }
+ 
+-static ULONG DiffValues(const VALUES *A, const VALUES *B)
++/* Compare two samples.  CompareVolatile selects whether the live counters
++   ExpectedIdleDuration and the accounting block take part.  They always do
++   for a sleep tick (DIFF_ALL); for an ordinary display-on sample
++   (DIFF_STABLE) they do not, because they move on almost every 500 ms tick.
++   AcctN stays compared in both modes: it only changes when a block read
++   fails, which is a real event. */
++static ULONG DiffValues(const VALUES *A, const VALUES *B, BOOLEAN CompareVolatile)
+ {
+     ULONG M = 0;
+     ULONG I;
+@@ -1277,7 +1302,7 @@ static ULONG DiffValues(const VALUES *A, const VALUES *B)
+     if (A->O.Svb != B->O.Svb) M |= 0x00020000UL;
+     if (A->O.Pidle != B->O.Pidle) M |= 0x00040000UL;
+     if (A->O.Intr != B->O.Intr) M |= 0x00080000UL;
+-    if (A->O.Exp != B->O.Exp) M |= 0x00100000UL;
++    if (CompareVolatile && A->O.Exp != B->O.Exp) M |= 0x00100000UL;
+     if (A->O.MenuCount != B->O.MenuCount) M |= 0x00200000UL;
+     if (A->O.MenuN != B->O.MenuN) M |= 0x00400000UL;
+     if (A->O.AcctN != B->O.AcctN) M |= 0x00800000UL;
+@@ -1287,7 +1312,8 @@ static ULONG DiffValues(const VALUES *A, const VALUES *B)
+     if (RtlCompareMemory(A->O.MenuState, B->O.MenuState,
+                          sizeof(A->O.MenuState)) != sizeof(A->O.MenuState))
+         M |= 0x02000000UL;
+-    if (RtlCompareMemory(A->O.Acct, B->O.Acct,
++    if (CompareVolatile &&
++        RtlCompareMemory(A->O.Acct, B->O.Acct,
+                          sizeof(A->O.Acct)) != sizeof(A->O.Acct))
+         M |= 0x04000000UL;
+     return M;
+@@ -1859,7 +1885,8 @@ static VOID ThreadProc(PVOID Context)
+                 LogSleepReadFail(E, FailId, FailAddr, &Now);
+             } else {
+                 Changed = LastRecordValues(E, &Last)
+-                              ? DiffValues(&Last, &V) : 0xFFFFFFFFUL;
++                              ? DiffValues(&Last, &V, DIFF_ALL)
++                              : 0xFFFFFFFFUL;
+                 if (Changed != 0) {
+                     AppendRecord(E, &V, SRC_SLEEPTICK, 0, Changed,
+                                  &Now, &Qpc);
+@@ -1892,7 +1919,8 @@ static VOID ThreadProc(PVOID Context)
+            display callback, i.e. when the state is still unknown). */
+         if (!DisplayOff && !DidDisplay && !DidEpoch && !DidPostOn) {
+             if (!HaveV && !ReadOrLog(E, &V, &Now)) break;
+-            Changed = E->HavePrev ? DiffValues(&E->Prev, &V) : 0xFFFFFFFFUL;
++            Changed = E->HavePrev ? DiffValues(&E->Prev, &V, DIFF_STABLE)
++                                  : 0xFFFFFFFFUL;
+             if (!E->HavePrev || Changed != 0) {
+                 AppendRecord(E, &V, SRC_SAMPLE, 0, Changed, &Now, &Qpc);
+                 E->Prev = V;

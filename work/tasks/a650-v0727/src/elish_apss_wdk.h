@@ -1,0 +1,38 @@
+#ifndef ELISH_APSS_WDK_H
+#define ELISH_APSS_WDK_H
+#include <ntddk.h>
+#include "rpmh_boot.h"
+
+/* A live exclusive ownership grant for the specified APSS DRV2 ACTIVE
+   slot. Window starts at the TCS register block (IRQ_STATUS at +4).
+   Keep mapping, controller power and slot reserved until unpin(cookie).
+   The owner also serializes all updates of the three aggregate BCM votes.
+   A failing pin may return a cookie for unconditional synchronous cleanup. */
+typedef struct {
+    volatile ULONG *window;
+    SIZE_T bytes;
+    PVOID cookie;
+    ULONG slot;
+} ElishApssGrant;
+
+typedef struct {
+    PVOID owner;
+    ULONG active_slot;
+    NTSTATUS (*pin)(PVOID owner, ULONG active_slot, uint64_t token, ElishApssGrant *grant);
+    VOID (*unpin)(PVOID owner, PVOID cookie);
+} ElishApssReservation;
+
+/* Fresh zeroed, nonpaged context. All transaction calls are serialized by
+   the DDR owner; callers stop dispatching before freeing retired context. */
+typedef struct {
+    KSPIN_LOCK lock;
+    volatile LONG initialized;
+    ULONG phase;
+    uint64_t token;
+    ElishApssReservation reservation;
+    ElishApssGrant grant;
+} ElishApssWdk;
+
+NTSTATUS ElishInitApssWdk(ElishApssWdk *ctx, const ElishApssReservation *reservation, ElishRpmhIo *io);
+NTSTATUS ElishRetireApssWdk(ElishApssWdk *ctx);
+#endif

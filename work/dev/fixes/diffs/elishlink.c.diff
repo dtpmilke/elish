@@ -1,0 +1,109 @@
+--- /mnt/c/elish-pc/data/share/src/elishlink/elishlink.c	2026-11-04 09:50:46.164271100 +0400
++++ elishlink/elishlink.c	2026-11-05 01:34:44.466507100 +0400
+@@ -43,6 +43,7 @@
+ static SERVICE_STATUS_HANDLE gSsh;
+ static SERVICE_STATUS        gSs;
+ static volatile LONG         gStop;
++static HANDLE                gDone;                /* Worker завершился (для корректного STOP) */
+ static UCHAR                *gRx, *gTx, *gWork;   /* gWork: 1 МБ для вывода EXEC и данных GET */
+ static ULONG                 gLogLines;
+ 
+@@ -612,7 +613,11 @@
+     lstrcatW(Line, Cmd);
+     lstrcatW(Line, L") >> C:\\Windows\\elishdiag.txt 2>&1\"");
+     if (CreateProcessW(NULL, Line, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &Si, &Pi)) {
+-        WaitForSingleObject(Pi.hProcess, WaitMs);
++        if (WaitForSingleObject(Pi.hProcess, WaitMs) == WAIT_TIMEOUT) {
++            Log("run: timeout %u ms, kill", WaitMs);
++            TerminateProcess(Pi.hProcess, 1);
++            WaitForSingleObject(Pi.hProcess, 2000);   /* дать умереть до закрытия хендлов */
++        }
+         CloseHandle(Pi.hProcess);
+         CloseHandle(Pi.hThread);
+     }
+@@ -620,6 +625,24 @@
+ 
+ #define FDEV L"\"URS\\VEN_QCOM&DEV_0597&SUBSYS_MTP08250&FUNCTION\\3&4281cf3&0&0\""
+ 
++/* разовая диагностика USB (logman/restart-device/tracerpt) — только по явному ключу DiagEnable=1 */
++static BOOL
++DiagEnabled(VOID)
++{
++    HKEY  K;
++    DWORD V = 0, N = sizeof(V), T = 0;
++
++    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\elishlink", 0,
++                      KEY_QUERY_VALUE, &K) != 0) {
++        return FALSE;
++    }
++    if (RegQueryValueExW(K, L"DiagEnable", NULL, &T, (LPBYTE)&V, &N) != 0 || T != REG_DWORD) {
++        V = 0;
++    }
++    RegCloseKey(K);
++    return V != 0;
++}
++
+ static VOID
+ Diag(VOID)
+ {
+@@ -630,6 +653,10 @@
+     Run(L"powercfg /change hibernate-timeout-ac 0 & powercfg /change hibernate-timeout-dc 0", 20000);
+     Run(L"powercfg /setacvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOCONLOCK 0 & powercfg /setdcvalueindex SCHEME_CURRENT SUB_VIDEO VIDEOCONLOCK 0 & powercfg /setactive SCHEME_CURRENT", 20000);
+     Run(L"sc query elishusb", 10000);
++    if (!DiagEnabled()) {
++        Log("diag: usb trace/restart skipped (set DiagEnable=1 to run)");
++        return;
++    }
+     Run(L"logman start elishtr -p Microsoft-WindowsPhone-Ufx 0xffffffffffffffff 0xff -o C:\\Windows\\elishtr.etl -ets", 20000);
+     Run(L"logman update elishtr -p Microsoft-WindowsPhone-UfxSynopsys 0xffffffffffffffff 0xff -ets", 20000);
+     Run(L"pnputil /restart-device " FDEV, 30000);
+@@ -680,6 +707,9 @@
+         Log("session ended");
+         Sleep(1000);
+     }
++    if (gDone != NULL) {
++        SetEvent(gDone);   /* Session() гарантированно дошла до DEACTIVATE_USB_BUS в out: */
++    }
+     return 0;
+ }
+ 
+@@ -691,9 +721,21 @@
+     (VOID)Type; (VOID)Data; (VOID)Ctx;
+     if (Ctl == SERVICE_CONTROL_STOP || Ctl == SERVICE_CONTROL_SHUTDOWN) {
+         gStop = 1;
++        gSs.dwCurrentState = SERVICE_STOP_PENDING;
++        gSs.dwControlsAccepted = 0;
++        gSs.dwWaitHint = 15000;
++        SetServiceStatus(gSsh, &gSs);
++        if (gDone != NULL && WaitForSingleObject(gDone, 10000) == WAIT_OBJECT_0) {
++            /* Worker вышел: сессия закрыта (DEACTIVATE) — процесс завершит Entry после dispatcher */
++            gSs.dwCurrentState = SERVICE_STOPPED;
++            gSs.dwWin32ExitCode = 0;
++            SetServiceStatus(gSsh, &gSs);
++            return NO_ERROR;
++        }
++        Log("handler: worker did not stop in 10 s, force exit");
+         gSs.dwCurrentState = SERVICE_STOPPED;
+         SetServiceStatus(gSsh, &gSs);
+-        ExitProcess(0);
++        ExitProcess(0);   /* крайний случай */
+     }
+     return NO_ERROR;
+ }
+@@ -708,6 +750,8 @@
+     gSs.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+     SetServiceStatus(gSsh, &gSs);
+     Worker(NULL);
++    gSs.dwCurrentState = SERVICE_STOPPED;
++    SetServiceStatus(gSsh, &gSs);
+ }
+ 
+ void __cdecl
+@@ -720,6 +764,7 @@
+     DWORD  One = 1;
+ 
+     Log("entry: %S", Cl);
++    gDone = CreateEventW(NULL, TRUE, FALSE, NULL);
+     if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\elishlink", 0, NULL, 0, KEY_SET_VALUE, NULL, &K, NULL) == 0) {
+         RegSetValueExW(K, L"EntryCalled", 0, REG_DWORD, (const BYTE *)&One, 4);
+         RegFlushKey(K);

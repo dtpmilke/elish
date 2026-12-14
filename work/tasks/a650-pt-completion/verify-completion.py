@@ -1,0 +1,28 @@
+"""Static checks of the archived provider. No loading or hardware access."""
+from pathlib import Path
+import runpy
+base=Path(__file__).resolve().parent
+v=runpy.run_path(str(base/'verify-ranges.py'))['v']
+b=v['b']
+iat={i.address-b.OPTIONAL_HEADER.ImageBase:i.name for mod in b.DIRECTORY_ENTRY_IMPORT for i in mod.imports}
+assert iat[0x41228]==b'ExFreePoolWithTag',iat[0x41228]
+v['verify'](b,{
+0x29dc4:'bl #0x15c20',0x29dd8:'b.eq #0x29e70',0x29de0:'str w8, [sp, #0x20]',
+0x29e68:'b #0x29fb0',0x29eb4:'bl #0x15c20',0x29ec8:'b.eq #0x29f60',
+0x29ed0:'str w8, [sp, #0x20]',0x29f58:'b #0x29fb0',0x29f84:'mov x2, #0x40',
+0x29f90:'bl #0x1380',0x29f98:'ldr x0, [sp, #0x18]',0x29f9c:'adrp x8, #0x41000',
+0x29fa0:'ldr x8, [x8, #0x228]',0x29fa4:'blr x8',0x29fa8:'mov w8, #0',
+0x29fac:'str w8, [sp, #0x20]',0x2a02c:'ldr w0, [sp, #0x20]',
+0x2ef64:'bl #0x36138',0x2ef74:'b.eq #0x2f000',0x2eff8:'b #0x2f20c',
+0x2f138:'bl #0x15c20',0x2f14c:'b.eq #0x2f1d0',0x2f154:'str w8, [sp, #0x24]',
+0x2f1c8:'b #0x2f20c',0x2f1e0:'mov x2, #0x30',0x2f1ec:'bl #0x1380',
+0x2f1f4:'ldr x0, [sp, #0x18]',0x2f1f8:'adrp x8, #0x41000',0x2f1fc:'ldr x8, [x8, #0x228]',
+0x2f200:'blr x8',0x2f204:'mov w8, #0',0x2f208:'str w8, [sp, #0x24]',0x2f288:'ldr w0, [sp, #0x24]',
+0x27588:'bl #0x1aba8',0x27590:'str w0, [sp, #0x10]',0x27620:'ldr w0, [sp, #0x10]',
+0x1ac30:'mov w8, #0',0x1ac34:'str w8, [sp, #0x24]',0x1ac78:'mov x8, #0x2210',
+0x1ac80:'ldr w8, [x8]',0x1ac84:'cmp w8, #0',0x1ac88:'b.eq #0x1ad84',
+0x1ace4:'bl #0x12d50',0x1acfc:'bl #0x12da8',0x1ad14:'bl #0x12e00',
+0x1ad40:'tbz w8, #0, #0x1ad84',0x1ad58:'bl #0x12e00',0x1ad80:'b #0x1ad3c',
+0x1ae20:'ldr w0, [sp, #0x24]'})
+print('PASS child/parent early errors precede ExFreePoolWithTag. Retry safety not established.')
+print('PASS zero-initialized success may skip TLB maintenance with zero vote count. No live evidence.')

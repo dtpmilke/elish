@@ -1,0 +1,228 @@
+--- a/PcieInitDxe.c
++++ b/PcieInitDxe.c
+@@ -35,8 +35,34 @@
+ #define PHY_PCS_SW_RESET           0x800
+ #define PHY_PCS_START_CONTROL      0x844
+ #define PHY_PCS_PCS_STATUS1        0x814
+ #define PHY_PCS_POWER_DOWN_CONTROL 0x840
+ 
++/* Шаг (б): WLAON/QFPROM_PWR_CTRL в пространстве QCA6390, доступ через remap-окно BAR0.
++ * Linux: cnss2/pci.c:389-426 (окно), 1221-1275 (RMW), 1965 (вызов до MHI);
++ * reg.h:7,66-71 (селектор/данные), 207-209 (адрес и маски 0x4|0x1). */
++#define WLAON_OFF     0x01F8031CUL
++#define WLAON_SEL     (0x40000000UL | ((WLAON_OFF >> 19) & 0x3FUL))  /* 0x4000003F */
++#define WLAON_DATA    (0x80000UL + (WLAON_OFF & 0x7FFFFUL))           /* 0x8031C */
++#define WLAON_MASK    0x00000005UL
++
++typedef struct {
++  UINT32 Bar;      /* назначенный EP BAR0 (младшие 32 бита), 0 — не назначен */
++  UINT32 Size;     /* размер BAR0 в байтах, 0 — не определён */
++  UINT32 Before;   /* QFPROM_PWR_CTRL до очистки, 0xFFFFFFFF — чтение не удалось */
++  UINT32 After;    /* QFPROM_PWR_CTRL после очистки */
++  UINT32 Status;   /* WLAON_* */
++} WLAON_INFO;
++
++#define WLAON_OK           0
++#define WLAON_NO_SIZE      1   /* размер BAR0 не определён / не помещается в окно */
++#define WLAON_BAR_MISMATCH 2   /* BAR0 не прочитался обратно; BAR восстановлен */
++#define WLAON_NO_MAP       3   /* GCD/MapMmio не дали MMIO-окно; доступа не было */
++#define WLAON_READ_FAIL    4   /* до чтения 0xFFFFFFFF — очистка не выполнялась */
++#define WLAON_VERIFY_FAIL  5   /* после записи биты 0x5 всё ещё стоят */
++#define WLAON_NOT_RUN      6   /* блок не выполнялся (линк не поднялся) */
++
++STATIC WLAON_INFO mWlaon;
++
+ STATIC UINT32 R(UINTN A) { return MmioRead32(A); }
+ STATIC VOID   W(UINTN A, UINT32 V) { MmioWrite32(A, V); }
+ STATIC VOID   S(UINTN A, UINT32 M) { MmioOr32(A, M); }
+@@ -106,8 +132,121 @@
+     A = E;
+   }
+   return EFI_SUCCESS;
+ }
+ 
++/* Всё окно [Base, Base+Len) должно быть NonExistent или уже MMIO. Если GCD считает
++ * его RAM/Reserved, MapMmio не меняет атрибуты, и запись уйдёт в память, а не в устройство. */
++STATIC BOOLEAN
++MmioRangeFree(EFI_PHYSICAL_ADDRESS Base, UINT64 Len)
++{
++  EFI_GCD_MEMORY_SPACE_DESCRIPTOR D;
++  EFI_PHYSICAL_ADDRESS            A = Base, End = Base + Len, E;
++
++  while (A < End) {
++    if (EFI_ERROR(gDS->GetMemorySpaceDescriptor(A, &D))) return FALSE;
++    if (D.GcdMemoryType != EfiGcdMemoryTypeNonExistent &&
++        D.GcdMemoryType != EfiGcdMemoryTypeMemoryMappedIo) return FALSE;
++    E = D.BaseAddress + D.Length;
++    if (E <= A) return FALSE;
++    if (E > End) E = End;
++    A = E;
++  }
++  return TRUE;
++}
++
++/* Размер EP BAR0 стандартной пробой маски. Возвращает байты и восстанавливает
++ * исходные BAR0/BAR1 и команду. Размер берём из младшего слова: BAR0 обязан
++ * лежать в 32-битном MEM-окне, BAR ≥ 4 ГБ в него всё равно не поместится. */
++STATIC UINT64
++Bar0Size(UINT32 *OrigLo, UINT32 *OrigHi, BOOLEAN *Is64)
++{
++  UINT32 Cmd, Lo, Hi, Raw, Mask;
++  UINT64 Size;
++
++  Cmd     = R(CFG1 + 0x04);
++  Lo      = R(CFG1 + 0x10);
++  *Is64   = ((Lo & 0x1u) == 0 && (Lo & 0x6u) == 0x4u);
++  Hi      = *Is64 ? R(CFG1 + 0x14) : 0;
++  *OrigLo = Lo;
++  *OrigHi = Hi;
++
++  W(CFG1 + 0x04, Cmd & 0xFFFCu);          /* Memory Space off на время пробы */
++  W(CFG1 + 0x10, 0xFFFFFFFFu);
++  if (*Is64) W(CFG1 + 0x14, 0xFFFFFFFFu);
++  Raw = R(CFG1 + 0x10);
++  W(CFG1 + 0x10, Lo);
++  if (*Is64) W(CFG1 + 0x14, Hi);
++  W(CFG1 + 0x04, Cmd & 0xFFFFu);
++
++  if ((Lo & 0x1u) != 0 || (Raw & 0x1u) != 0) return 0;   /* не memory BAR */
++  if ((Raw & 0x6u) != (Lo & 0x6u)) return 0;             /* тип изменился */
++  Mask = Raw & 0xFFFFFFF0u;
++  if (Mask == 0) return 0;
++  Size = (~(UINT64)Mask) + 1;
++  if (Size < 0x90000u || (Size & (Size - 1)) != 0) return 0;
++  if (Size > (UINT64)(MEM_LIMIT - MEM_BASE + 1)) return 0;
++  return Size;
++}
++
++/* Шаг (б): очистка QFPROM_PWR_CTRL (0x1F8031C) через окно 0x3F, как cnss2.
++ * BAR0 назначается только внутри уже настроенного ATU MEM 1:1 (MEM_BASE..MEM_LIMIT).
++ * Любая неудача — без записи в WLAON; BAR0 при ошибке назначения восстанавливается. */
++STATIC VOID
++WlaonClear(VOID)
++{
++  UINT32  OrigLo, OrigHi, Cmd;
++  UINT64  Size, Addr;
++  BOOLEAN Is64;
++
++  OrigLo = 0;
++  OrigHi = 0;
++  Is64   = FALSE;
++  mWlaon.Bar    = 0;
++  mWlaon.Size   = 0;
++  mWlaon.Before = 0xFFFFFFFFu;
++  mWlaon.After  = 0;
++  mWlaon.Status = WLAON_NO_SIZE;
++
++  Size = Bar0Size(&OrigLo, &OrigHi, &Is64);
++  if (Size == 0) return;
++  mWlaon.Size = (UINT32)Size;
++
++  /* выравнивание по размеру BAR: MEM_BASE не обязан быть кратен 4 МБ */
++  Addr = ((UINT64)MEM_BASE + Size - 1) & ~(Size - 1);
++  if (Addr < (UINT64)MEM_BASE || Addr + Size - 1 > (UINT64)MEM_LIMIT) return;
++
++  Cmd = R(CFG1 + 0x04);
++  W(CFG1 + 0x04, Cmd & 0xFFFCu);          /* MSE off, пока меняем BAR */
++  W(CFG1 + 0x10, (UINT32)Addr);
++  if (Is64) W(CFG1 + 0x14, (UINT32)(Addr >> 32));
++  Cmd = R(CFG1 + 0x04);
++  W(CFG1 + 0x04, (Cmd & 0xFFFFu) | 0x6u); /* Memory Space | Bus Master у EP */
++
++  if ((R(CFG1 + 0x10) & 0xFFFFFFF0u) != (UINT32)Addr ||
++      (Is64 && R(CFG1 + 0x14) != (UINT32)(Addr >> 32))) {
++    W(CFG1 + 0x04, Cmd & 0xFFFCu);
++    W(CFG1 + 0x10, OrigLo);
++    if (Is64) W(CFG1 + 0x14, OrigHi);
++    W(CFG1 + 0x04, Cmd & 0xFFFFu);
++    mWlaon.Status = WLAON_BAR_MISMATCH;
++    return;
++  }
++  mWlaon.Bar    = (UINT32)Addr;
++  mWlaon.Status = WLAON_NO_MAP;
++
++  /* если GCD считает окно RAM/Reserved — не трогаем: запись ушла бы в память */
++  if (!MmioRangeFree((EFI_PHYSICAL_ADDRESS)Addr, 0x90000)) return;
++  if (EFI_ERROR(MapMmio((EFI_PHYSICAL_ADDRESS)Addr, 0x90000))) return;
++
++  W((UINTN)(Addr + 0x310Cu), (UINT32)WLAON_SEL);
++  mWlaon.Before = R((UINTN)(Addr + WLAON_DATA));
++  if (mWlaon.Before == 0xFFFFFFFFu) { mWlaon.Status = WLAON_READ_FAIL; return; }
++
++  W((UINTN)(Addr + WLAON_DATA), mWlaon.Before & ~((UINT32)WLAON_MASK));
++  mWlaon.After  = R((UINTN)(Addr + WLAON_DATA));
++  mWlaon.Status = ((mWlaon.After & WLAON_MASK) == 0) ? WLAON_OK : WLAON_VERIFY_FAIL;
++}
++
+ /* APPS SMMU: у UEFI нет правила для PCIe0 (SID 0x1c00/0x7f), а sCR0.USFCFG=1 — первый же DMA QCA6390
+  * даёт fault и гипервизор сбрасывает SoC. Делаем как банки самого UEFI и qcom_smmu_cfg_probe в Linux:
+  * S1-банк с SCTLR.M=0 (трансляции нет) + SMR/S2CR на него. Возвращает индекс SMR или 0xFF. */
+@@ -150,7 +289,11 @@
+   UINTN  i;
+   UINT32 V = 0;
+   STATIC CONST UINT32 Branch[] = { 0x6f004, 0x8c004, 0x6f02c, 0x8d058, 0x9000c };
+ 
++  ZeroMem(&mWlaon, sizeof(mWlaon));
++  mWlaon.Before = 0xFFFFFFFFu;
++  mWlaon.Status = WLAON_NOT_RUN;
++
+   GpioOut(79, 0, 1, FALSE);           /* PERST# в сбросе */
+   GpioIn(80, 1, 3);                   /* CLKREQ: pci_e0, pull-up */
+   GpioIn(81, 0, 3);                   /* WAKE: вход, pull-up */
+@@ -218,10 +361,14 @@
+     V = R(DBI + 0x72c);
+     if ((V & (1u << 4)) && !(V & (1u << 29))) break;
+     Ms(10);
+   }
+   if (!(V & (1u << 4))) return 4;
+   Ms(100);
+   *Id = R(CFG1);
+   if (*Id == 0xFFFFFFFF || *Id == 0) return 5;
++
++  /* Шаг (б): сброс WLAON/QFPROM. Ошибка шага не валит линк — статус уходит в ElishPcie.
++   * 17cb:1101 — QCA6390 (cnss2/bus.h:16-17); чужое устройство на шине 1 не трогаем. */
++  if (*Id == 0x110117CBu) WlaonClear();
+   return 0;
+ }
+@@ -243,11 +390,16 @@
+   EFI_ACPI_TABLE_PROTOCOL *Acpi;
+   ELISH_MCFG               T;
+   UINTN                    Key;
+-  UINT32                   Res[4];
++  UINT32                   Res[9];
+   EFI_STATUS               St = EFI_NOT_STARTED;
+   STATIC EFI_GUID          VarGuid = { 0x3f7b2c1e, 0x9a4d, 0x4e6b, { 0x8c, 0x55, 0xe1, 0x15, 0x0a, 0x7f, 0x0c, 0x01 } };
+ 
+   gBS->CloseEvent(Event);          /* ReadyToBoot может прийти несколько раз */
+ 
+   Res[1] = 0;
++  Res[4] = 0;
++  Res[5] = 0;
++  Res[6] = 0xFFFFFFFFu;
++  Res[7] = 0;
++  Res[8] = WLAON_NOT_RUN;
+   if (gST->ConOut != NULL) gST->ConOut->OutputString(gST->ConOut, L"elish PCIe0: start\r\n");
+@@ -263,5 +415,10 @@
+   Res[0] = BringUp(&Res[1]);
++  Res[4] = mWlaon.Bar;
++  Res[5] = mWlaon.Size;
++  Res[6] = mWlaon.Before;
++  Res[7] = mWlaon.After;
++  Res[8] = mWlaon.Status;
+   {
+     UINT32 Smr = (Res[0] == 0) ? SmmuBypassPcie() : 0xFF;
+     CHAR16 Sm[80];
+     UnicodeSPrint(Sm, sizeof(Sm), L"elish PCIe0: smmu smr %u\r\n", Smr);
+@@ -289,8 +446,10 @@
+   Res[3] = (UINT32)St;
+   {
+-    CHAR16 Msg[160];
+-    UnicodeSPrint(Msg, sizeof(Msg), L"elish PCIe0: step %u id %08x lnksta %08x mcfg %r\r\n", Res[0], Res[1], Res[2], St);
++    CHAR16 Msg[224];
++    UnicodeSPrint(Msg, sizeof(Msg),
++                  L"elish PCIe0: step %u id %08x lnksta %08x mcfg %r bar0 %08x sz %x wlaon %08x->%08x st %u\r\n",
++                  Res[0], Res[1], Res[2], St, Res[4], Res[5], Res[6], Res[7], Res[8]);
+     if (gST->ConOut != NULL) gST->ConOut->OutputString(gST->ConOut, Msg);
+   }
+   gRT->SetVariable(L"ElishPcie", &VarGuid, EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                    sizeof(Res), Res);

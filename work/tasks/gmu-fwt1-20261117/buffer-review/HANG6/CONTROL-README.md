@@ -1,0 +1,15 @@
+# HANG6 typed control observations
+
+Versioned HANG5 copy. Existing Broker methods remain AST-identical except one additional `capture_controls(self,d['root'],d['active']['ib'][0],Abort,Hold)` call after depth1 capture. `control_refs.py` is the only new production helper. Existing adapter, ring selector and depth1 parser are byte-identical. No wrapper/device work in this folder.
+
+Fully reparse and hash-check captured parent and first child; current epoch/root still come from unchanged broker gates. One unique final WAIT_MEM_GTE14/count4 with reserved0 requires exact immediately preceding EVENT_WRITE46/count4 event1c/ref-1,46/count4 event1d/ref,46/count1 event3f, matching both addresses. One unique parent START_BIN50/count5: bins1..8, slot words1..1024,total<=1024DWORDs,39bit aligned range and <=2pages. Wait4bytes and exact prefix bytes must not overlap each other, parent or first-child source. No scanning encoded pointer-like data. No shader/resource/deeper reads.
+
+Signed comparison comes from pinned fresh Mesa PM4 XML `../native-wddm-review/resource-adreno-pm4.xml` WAIT_MEM_GTE domain documentation, SHA256484ed0a50718b431d9cfade59c4bb7980389c529170cd5e358874212e86797bb. `condition_at_capture` uses that documented signed32 comparison; it is not an actual-SQE execution proof or CP-position inference. Value below reference cannot distinguish not-yet-reached from blocked execution; satisfied memory value cannot prove packet completion. Prefix BODY_DWORDS0 is recorded, never diagnosed as failure/no execution. Each slot receives bounded packet parsing only; deeper commands are not followed.
+
+PFN/cache/strictpage/read/time/transport/HOLD machinery unchanged:25seconds,12physicalpages; fixture needs9pages/20commands. Invalid PTE/unknown RAM/cache/time bound becomes optional abort; pending/staleBoot/disk errors remain return2/HOLD. Exclusive control plan, exact bin+SHA and per-target JSON; partial bin+SHA if aborted after bytes were obtained. No implicit resume.
+
+`python test_control_refs.py`:15 tests, real H5 source with mocked PFN/pages and full integrated broker, plus malformed/ambiguous shape, bad tail/parity/reference/flags, range caps, hash mismatch before reads, pending/optionalabort/disk/exclusive persistence. `test-results.txt` and `test-regression-results.txt`: ordinary unittest discovery46/46PASS. The copied NOP-child fixture expects explicit control-shape optionalabort after completed depth1/6pages/14calls. `run_regression.py` also runs ordinary discovery without production mocks.
+
+Optional RPTR/ring-state host captures belong to the root producer, outside this broker's physical walker. Their presence does not establish GPU/CPU visibility or command execution position. No HFI storage freshness/lifetime assumption is added here.
+
+Final required ordinary discovery: `python -m unittest discover -s work/tasks/gmu-fwt1-20261117/buffer-review/HANG6 -p test_*.py -v`: 46/46 PASS (`test-results.txt`). Copied NOP-child fixture now correctly expects completed depth1/6pages/14calls followed by explicit control-shape optional abort. Production unchanged.

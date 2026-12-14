@@ -1,0 +1,5 @@
+1	PASS D0: 20 init cases, chip/download/fwinfo pause, rapid resume, stop, real failure
+2	PASS: a missed lift cannot replay a new undelivered press
+3	PASS: 108 synthetic reset cycles after mixed-contact recovery
+4	PASS: WDT 10/11, interrupted reload, FW validation, bounded delay, HID loss/retry, 10 contacts
+5	PASS: historical markers, 108 reset states, reload 100, frame/report limits 200/40

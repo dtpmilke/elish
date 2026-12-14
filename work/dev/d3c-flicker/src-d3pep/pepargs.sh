@@ -1,0 +1,11 @@
+ARGS=("1dc308 d503201f" "19ff84 00000002" "117918 37f80374" "1178f0 37f804b4" "f5ccc 52800000"
+ "125ba0 b9001d3f d5033f9f b9000d3f" "126174 b9001d3f d5033f9f b9000d3f" "1263b8 b9001d3f d5033f9f b9000d3f" "126570 b9001d3f d5033f9f b9000d3f"
+ "126770 b9001d3f d5033f9f b9000d3f" "126af0 b9001d3f d5033f9f b9000d3f" "126e14 b9001d3f d5033f9f b9000d3f" "127158 b9001d3f d5033f9f b9000d3f"
+ "12528c f0000548 f9452108 b4000048 b9001d1f d503201f d503201f d503201f d503201f d503201f d503201f"
+ '!ed [uc] 40801c 0' '!ed [uc] 408014 0')
+ARGS+=("20b5d8 2a0903e8")
+ARGS+=("101e80 d65f03c0")
+ARGS+=("145938 d65f03c0")
+ARGS+=("5c50 d65f03c0")
+ARGS+=("ff7f0 d503201f")    # RCG update: не ждать бесконечно
+ARGS+=("215624 14000005")    # без AcceptProcessorNotification: PEP не управляет idle/perf CPU

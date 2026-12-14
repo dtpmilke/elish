@@ -1,0 +1,1 @@
+Get-PnpDevice | Where-Object { $_.InstanceId -match 'QCOM2518|QCOM2571|BTHENUM|BTH\|QCOM2519' -or $_.FriendlyName -match 'Bluetooth|UART' } | Select-Object Status,Class,FriendlyName,InstanceId | Format-Table -AutoSize -Wrap | Out-String -Width 250

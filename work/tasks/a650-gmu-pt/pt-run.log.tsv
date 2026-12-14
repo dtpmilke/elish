@@ -1,0 +1,5 @@
+8	PASS: reject noncoherent range in each of six positions before binding
+9	PASS: powered MMU1, reset gate, five bad/partial tables, six allocation and six partial bind rollbacks
+10	PASS: lease loss and GAHB off block detach, CX loss after unbind retains pages and retries flush only
+11	PASS: partial close retains final MDL and resumes at the first remaining range
+12	PASS: six MDLs, assigned log/HFI, missing flush ACK, ambiguous detach, close retry, no double unbind, clean drain

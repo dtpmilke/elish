@@ -1,0 +1,7 @@
+# Adreno 650 power + interconnect bridge (offline)
+
+This ARM64 object joins the board's power lifecycle to the existing scoped ICB vote builder. The boot edge must obtain a per-client vote for MC0, SH0, SN11, CN0 and ACV before DMA or CM3 is allowed. On stop or partial failure, CM3 and DMA quiescence precede memory removal; an unconfirmed bus retirement leaves the CX/clock/owner leases in place for retry. No code writes PCIe, Wi-Fi or USB votes, arbitrary MMIO or PEP state.
+
+Build on the existing x64 WDK host with build.ps1. ARM64 COFF SHA-256 773FD68D8311538D21BA253B011D95FD77E823C4E86EAE3AB9B793932E53BFB2. The x64 test uses the archive vote packet and a fault-injecting fake controller. It checks bad packet, out-of-order start, retained votes on submit/retire failure, retained resources on quiesce failure and peer vote preservation in the test controller.
+
+Deployment gate: this is not a driver package and must not be plugged into WDDM as a mock provider. On real EL the current vendor PEP cannot instantiate its shared ICB arbiter. A board-qualified owner must implement the existing grant, submit, readback and retire contract before installation. Verify exclusive ownership for GPU/GMU, observe map completion and real HFI, then require DXGI Adreno draw/readback, screen stability and resume. Leave the current Basic Display and the E190 image intact until there is a qualified test candidate.

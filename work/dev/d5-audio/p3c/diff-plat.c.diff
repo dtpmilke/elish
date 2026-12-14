@@ -1,0 +1,42 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\d5-audio\\p3b\\src\\plat.c" "b/C:\\elish-pc\\work\\dev\\d5-audio\\p3c\\src\\plat.c"
+index ccd7a7d..d083e06 100644
+--- "a/C:\\elish-pc\\work\\dev\\d5-audio\\p3b\\src\\plat.c"
++++ "b/C:\\elish-pc\\work\\dev\\d5-audio\\p3c\\src\\plat.c"
+@@ -158,8 +158,10 @@ struct _ELISH_PLAT {
+      * DspPlayStart/DspPlayStop на фронтах потока в Worker; DspLife=0 — поведение p2 */
+     ULONG               DspLife;
+     BOOLEAN             DspPlayOn;       /* фронт потока: PlayStart отправлен, ждём PlayStop */
++    ULONG               DspStopMask;     /* [2] бит = усилитель остановлен: стоп не повторяем (Worker+монитор) */
+     ULONG               DspPlayStarts[8], DspPlayStops[8];
+     ULONG               DspMboxErr[8];   /* D6: ошибки ответа mailbox в PlayStart/PlayStop */
++    ULONG               DspEnErr[8];     /* [4] ошибки AMP_EN/GLOBAL_EN в DspPlayStart */
+     ULONG               DspPlayStartUs, DspPlayStopUs;   /* D4: максимум, мкс (весь фронт, все усилители) */
+     CS_WMFW            *Fw;              /* только на время AmpsUp */
+     CS_BIN             *Bin;
+@@ -995,9 +997,14 @@ static VOID Worker(PVOID ctx)
+                         if (us > c->DspPlayStopUs) c->DspPlayStopUs = us;
+                         RegDw(c, L"DspPlayStopUs", c->DspPlayStopUs);
+                     }
++                    /* [1] флаг строго ДО ApplyVolumes: иначе [D2] пропускает DSP-усилители при !DspPlayOn
++                     * и после DspPlayStart размьюта не происходит. Стоп-фронт: ApplyVolumes не зовём
++                     * вовсе — громкость на стопе не поднимаем. */
++                    c->DspPlayOn = run;
+                     if (run) ApplyVolumes(c);
++                } else {
++                    c->DspPlayOn = run;
+                 }
+-                c->DspPlayOn = run;
+                 AmpUnlock(c);
+             }
+             if (run) {
+@@ -1121,8 +1128,10 @@ NTSTATUS PlatStart(PELISH_PLAT c)
+     RtlZeroMemory(c->DspPlayStarts, sizeof(c->DspPlayStarts));
+     RtlZeroMemory(c->DspPlayStops, sizeof(c->DspPlayStops));
+     RtlZeroMemory(c->DspMboxErr, sizeof(c->DspMboxErr));
++    RtlZeroMemory(c->DspEnErr, sizeof(c->DspEnErr));
+     c->DspPlayStartUs = c->DspPlayStopUs = 0;
+     c->DspPlayOn = FALSE;
++    c->DspStopMask = 0;   /* [2] ни один усилитель ещё не остановлен */
+     c->DspOkMask = c->DspFailMask = c->DspFaultMask = c->DspCoreMask = 0;
+     DspReadCfg(c);                     /* до создания Topology: от неё зависит диапазон громкости */
+     RegDw(c, L"DrvVersion", 0x00010302);   /* 1.3.2: этап 3 + диагностика «нет звука» + DspRawDump; при DspEnable = 0 поведение 1.0 */

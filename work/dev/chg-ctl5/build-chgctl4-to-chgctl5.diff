@@ -1,0 +1,31 @@
+diff --git a/chg-ctl4/src/build-chgctl4.sh b/chg-ctl5/src/build-chgctl5.sh
+index 61baf5a..b523450 100644
+--- a/chg-ctl4/src/build-chgctl4.sh
++++ b/chg-ctl5/src/build-chgctl5.sh
+@@ -1,8 +1,8 @@
+ #!/bin/bash
+-# Сборка elishbat.c (chg-ctl4: Stop/Start без зависаний, SetIclSafe read-back,
+-# TempBad 0x3C/0x2A, G15 NOMAP, state 4, G10 exception, ChgTempTestOffset) ->
+-# out/elishbat-chgctl4.unsigned.sys (ARM64, WDM, battery miniclass).
+-# Без подписи — подпись делает координатор. Тот же набор флагов, что в build-chgctl3.sh.
++# Сборка elishbat.c (chg-ctl5: G10 restore до early-return, Guard вне Stop,
++# KMUTEX вместо FAST_MUTEX, тепловой state при ChgCtlErr=4/5) ->
++# out/elishbat-chgctl5.unsigned.sys (ARM64, WDM, battery miniclass).
++# Без подписи — подпись делает координатор. Тот же набор флагов, что в build-chgctl3/4.sh.
+ set -e
+ set -o pipefail
+ cd "$(dirname "$0")"
+@@ -24,10 +24,10 @@ run clang --driver-mode=cl --target=aarch64-pc-windows-msvc /c /kernel /GS- /O2
+   /I$W/Include/$V/km/crt /I$W/Include/$V/km /I$W/Include/$V/shared /I$S/Include/$V/shared \
+   /Fo$OUT/ elishbat.c
+ run lld-link /DRIVER /SUBSYSTEM:NATIVE,10.0 /TSAWARE:NO /ENTRY:DriverEntry /MACHINE:ARM64 /NODEFAULTLIB /RELEASE /OPT:REF \
+-  /MAP:$OUT/elishbat-chgctl4.map /OUT:$OUT/elishbat-chgctl4.unsigned.sys $OUT/elishbat.obj \
++  /MAP:$OUT/elishbat-chgctl5.map /OUT:$OUT/elishbat-chgctl5.unsigned.sys $OUT/elishbat.obj \
+   $W/Lib/$V/km/ARM64/ntoskrnl.lib $W/Lib/$V/km/ARM64/hal.lib $W/Lib/$V/km/ARM64/battc.lib
+ 
+-sha1sum "$OUT/elishbat-chgctl4.unsigned.sys" > "$OUT/sha1"
++sha1sum "$OUT/elishbat-chgctl5.unsigned.sys" > "$OUT/sha1"
+ sha1sum elishbat.c >> "$OUT/sha1"
+ cat "$LOG"
+-ls -la "$OUT/elishbat-chgctl4.unsigned.sys" "$OUT/elishbat-chgctl4.map" "$OUT/sha1"
++ls -la "$OUT/elishbat-chgctl5.unsigned.sys" "$OUT/elishbat-chgctl5.map" "$OUT/sha1"

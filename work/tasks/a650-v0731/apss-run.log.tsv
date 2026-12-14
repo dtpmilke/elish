@@ -1,0 +1,5 @@
+9	PASS deferred completion on both slots, 64-bit token, wrong cookie/slot/DRV/client/IRQL, busy, partial, duplicate
+10	PASS DDR messages and addresses, 7 partial masks per slot, read failure after partial, unknown status, late full ACK
+11	PASS 10 post-ACK read failures on both slots, no duplicate trigger, cleanup write or IRQ clear
+12	PASS both ACTIVE slots, concurrent pin/retire, 32 bad grants incl display, wrong DRV, offset, stale token, no foreign accesses
+18	PASS WDK ARM64 /analyze SHA256=EF6823980B646CD04CAD3A03895AC4F621F341AAC2C594C8DB5E19765A02F281

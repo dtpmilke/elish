@@ -1,0 +1,17 @@
+--- src/build.sh	2026-11-02 21:57:14.000000000 +0400
++++ p1/src/build.sh	2026-11-05 15:13:03.020695000 +0400
+@@ -26,9 +26,9 @@
+   $W/Lib/wdf/kmdf/ARM64/$K/wdfdriverentry.lib $W/Lib/wdf/kmdf/ARM64/$K/wdfldr.lib \
+   $W/Lib/$V/km/ARM64/portcls.lib $W/Lib/$V/km/ARM64/ks.lib $W/Lib/$V/km/ARM64/libcntpr.lib \
+   $W/Lib/$V/km/ARM64/ntoskrnl.lib $W/Lib/$V/km/ARM64/hal.lib $W/Lib/$V/km/ARM64/bufferoverflowfastfailk.lib
+-C=~/nvtbb-cert2
+-osslsigncode sign -certs $C/chain.pem -key $C/leaf.key -h sha256 -n elishwav \
+-  -in $OUT/elishwav.unsigned.sys -out $OUT/elishwav.sys.tmp && mv -f $OUT/elishwav.sys.tmp $OUT/elishwav.sys
++# dev-сборка (unsigned): шаг подписи (osslsigncode, ~/nvtbb-cert2) пропущен намеренно —
++# подпись делает координатор; выход = elishwav.unsigned.sys
++cp -f $OUT/elishwav.unsigned.sys $OUT/elishwav.sys
+ cp -f $OUT/elishwav.sys ./elishwav.sys
+-shasum $OUT/elishwav.sys
+-ls -la $OUT/elishwav.sys
++shasum $OUT/elishwav.unsigned.sys
++ls -la $OUT/elishwav.unsigned.sys

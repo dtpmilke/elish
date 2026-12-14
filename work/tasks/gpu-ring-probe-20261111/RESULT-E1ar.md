@@ -1,0 +1,7 @@
+# E1ar (2026-11-12 22:12): p1e (p1c + литерал селектора 0x2bb0b4 0x650001->0x65a001; sha1 0faef135, подпись Valid; unsigned 5f400a98; diff к p1c = CheckSum + 1 байт) + preset-e1aq (SECURE_MODE 1 в памяти) + образ pep12c; один gpu-arm
+- [факт] StartDevice=0 (SA-DDI-RET w0=0), IDLE-RET w0=1; BSOD 0x3B в DdiEscape (NULL [ctx+0x14b0]) ИСЧЕЗ — таблица B для 0x65a001 DdiEscape пропускает.
+- [поправка по Fable] Утверждение «p1e убрал NULL в DdiEscape» НЕ доказано: pep12c (p1c, тот же NULL) тоже кончился 0x116 без 0x3B; $t1 из FIX-IDX — структура dxgkrnl, не hw-ctx qcdx (маркер +0x1130 = 0, поля пусты). Для замера нужен ctx: в [PATCH] добавить `r $t9 = @x0` (на входе 0x1de28 x0=ctx).
+- [факт] Кольцо E1ar-ring.bin ПОВТОРЯЕТ pep12c: ERR=afb args=(2,1,0x800000) (HANG_DETECT-подпись), 248× ERR=0x4fa args(1,0,ptr,0x71,0x72) из qcdx+0x28d674, 2858/2882 (+0x29a054/+0x29a170). Разбор 0x4fa — разведчик gpu-4fa-20261112.
+- [факт] Итог: BSOD 0x116 TDR (Arg2 qcdx+0x154d0), как в pep12c-прогоне: планировщик отправил работу, fence не пришёл. Теперь CP остаётся в SECURE_MODE 1 (проба) → рендер ожидаемо не идёт; настоящий вопрос — выход из secure-режима (SECURE_MODE 0 виснет, CP_BUSY 0x800005).
+- Таблица B для 0x65a001 пока диагностика (пригодность не доказана; callbacks ключей 13/14 сравнивают chip 0x61d001/0x650001 отдельно).
+- p1e установлен в DriverStore (откат: бэкап C:\elish\gpu\backup\p1e-20261112221146\qcdxkm8250.prev.52AD1A14.sys). Лог E1ar-arm.log.

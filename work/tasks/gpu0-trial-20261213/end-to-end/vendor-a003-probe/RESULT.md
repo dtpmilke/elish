@@ -1,0 +1,7 @@
+# Adreno A003 physical-transport probe (not deployable)
+
+The candidate uses the real p2j QCDX GMU HFI submit routine reached after earlier startup checks. It substitutes only the 640-byte elish bandwidth packet into the existing private QCDX buffer when the driver arrives at the historical no-table edge with family/chip and empty table state checked. The vendor path still rewrites the sequence and waits for the actual firmware ACK. The probe never sets the table-ready flag and never enters normal renderer initialization on a successful experimental ACK; it returns to the original failure path with the E1A10100 telemetry marker. Stock table and failure paths remain unchanged.
+
+The real CX/AXI/DDR bootstrap must already have succeeded before this hook; this probe cannot create an initial host vote. It contains no replacement PEP, broad clock/PM change or new RPMh MMIO writer. Archive wait policy 1 was selected for the candidate, and the reduced packet is unproved on hardware. A successful marker would establish firmware ACK for this packet only, not applied DDR bandwidth or safe cleanup. Do not install: the out-of-line machine-code thunks lack matching Windows unwind coverage and cleanup after a new vote has not been verified. A tested ARM64 driver with normal unwind metadata, checked board/boot identity, confirmed bootstrap and independent rollback is required first.
+
+Run build.ps1 then python -B test_probe.py. No binary has been signed or sent to the tablet.

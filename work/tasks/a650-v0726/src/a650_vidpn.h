@@ -1,0 +1,27 @@
+#ifndef ELISH_A650_VIDPN_H
+#define ELISH_A650_VIDPN_H
+
+#include "a650_display.h"
+
+#define ELISH_DOD_SOURCE 0
+#define ELISH_DOD_TARGET 0
+#define ELISH_PANEL_WIDTH 1600u
+#define ELISH_PANEL_HEIGHT 2560u
+
+typedef struct ElishDod {
+    PDEVICE_OBJECT pdo;
+    ElishDisplay display;
+    DXGKCB_QUERYVIDPNINTERFACE queryVidPn;
+    BOOLEAN committed;
+    LONG visible;
+} ElishDod;
+
+DXGKDDI_ISSUPPORTEDVIDPN ElishDodIsSupportedVidPn;
+DXGKDDI_RECOMMENDFUNCTIONALVIDPN ElishDodRecommend;
+DXGKDDI_ENUMVIDPNCOFUNCMODALITY ElishDodEnumModes;
+DXGKDDI_COMMITVIDPN ElishDodCommit;
+DXGKDDI_UPDATEACTIVEVIDPNPRESENTPATH ElishDodUpdatePath;
+DXGKDDI_RECOMMENDMONITORMODES ElishDodMonitorModes;
+DXGKDDI_SETVIDPNSOURCEVISIBILITY ElishDodVisibility;
+
+#endif

@@ -1,0 +1,46 @@
+; elishobs: read-only platform observer for SM8250 (cmd-db / Apps RSC / PDC / AOSS).
+; Xiaomi Pad 5 Pro (elish), Windows ARM64. WDM, ROOT\ELISHOBS, demand-start.
+; Signing/catalog is done by the coordinator; without a signed catalog use
+; elishobs_system.cmd (registry install) as described in INSTALL.md.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Prov%
+DriverVer   = 11/06/2026,1.0.0.0
+CatalogFile = elishobs.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Prov% = Std,NTarm64
+
+[Std.NTarm64]
+%Desc% = elishobs, ROOT\ELISHOBS
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Desc%
+
+[SourceDisksFiles]
+elishobs.sys = 1
+
+[elishobs.NT]
+CopyFiles = elishobs.Copy
+
+[elishobs.Copy]
+elishobs.sys
+
+[elishobs.NT.Services]
+AddService = elishobs,0x00000002,elishobs.Svc
+
+[elishobs.Svc]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\elishobs.sys
+
+[Strings]
+Prov = "elish"
+Desc = "elish platform observer (read-only: cmd-db/RSC/PDC/AOSS)"

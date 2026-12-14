@@ -1,0 +1,7 @@
+# PEP interconnect owner: verified SM8250 inputs
+
+The board compiler consumes the pinned elish live tree and all BCM metadata from the real AOP Command DB capture. It reconstructs all 161 nodes and 36 BCM descriptors, preserving voter identity and policy blacklists. It resolves six routes: Adreno config/memory, CPU memory, Wi-Fi PCIe memory, USB memory, and display memory. MC0, SH0 and ACV are shared by Adreno, CPU, PCIe and USB on APSS. Display uses an independent RSC even where BCM names/addresses match. The retirement test verifies graph membership, not numerical or hardware arbitration.
+
+verify.py also derives the boot reference demand in Linux units from the captured speed-bin matching Android's observed seven levels and 305 MHz default. DDR7 and DDR8 use the same Linux use case 2 at 1,171,875,000 B/s peak / 0 average B/s. This integer is not a Windows ICB field until that ABI and its unit are verified. The firmware already describes a Windows PEP request GFX3D->EBI1 in graphics F0/F1, but the installed PEP failed shared ICB initialization; replacing that AML number wouldn't create an arbiter.
+
+The stock Windows table doesn't just lack SN14/SN15: several other groups differ by node membership even if the names are identical. Do not rename or collapse display BCMs into APSS. Outputs are data for a board-specific owner, not vendor PE patches or a replacement Windows PEP. No installation, register access or reboot here. Rerun verify.py and topology.py with local Python and pefile.

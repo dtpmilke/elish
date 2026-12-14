@@ -1,0 +1,11 @@
+# HANG1 — first CP HANG, before reset
+
+Device currently Android, unchanged signed p1x1E2BEA09, Start4/flush. Same UEFI e3a1ea06/Windows26100.4349/USBoff/DisableExternal4. No driver/firmware/OS/registry feature change. This is an observation run.
+
+Question: what requested MMU root, CP readback, and command ring exist at the first CP HANG branch before ResetEngine? EARLY1 first SMMU already followed earlier HANG/reset; post HFI was secondary there. Avoid another late-only HFI snapshot.
+
+Exact p1x source gates are READY in buffer-review/EARLY1-SMMU.md sections6–7: H=x20 at1b798, readbackH1378 allocation24bytes and gpuringH12d8 allocation64KiB with matched free paths. A nonnull pointer alone is insufficient: runtime checks H canonical/aligned, adjacent instruction fingerprint, whole H and child-buffer readability with $vvalid. Capture requires independent artifact review before live. No physical/MMIO reads. CP readback is explicitly labelled MAY-BE-STALE; don't equate it with synchronous live MMU registers without completed packet/fence proof. Null/unreadable optional child buffer produces an explicit unavailable marker; H and three log rings remain required.
+
+Build python work/tasks/gmu-fwt1-20261117/prepare_hang1.py. Validate preset-hang1.kd with work/tasks/nokd-20261115/validate-preset.ps1 expecting30commands/not_ok0. capture-hang1.ps1 -Event HANG -Tag offline -ValidateOnly and -Event SMMU must validate; check-script all new PS1. Resident bu15 is direct1b798 before BLloggerafb; no common10920 condition/no&&. Existing observers retained, no ba14. First HANG saves six blobs H/mmu-readback/gpuring/3errorrings, checks sizes, clears12+15 and separateg. First SMMU uses existing strict three-ring capture and is labelled SMMU, not first HANG. First matched event ends observer; no further diagnostic holding.
+
+Service boot: exact serial ELISH_SERIAL temporaryboot-pep12c; remote-early1.sh stage(strictp1x/Stopped/Start4/Valid/noOverride/noArmed), ensureGuard0. Fresh run-hang1.ps1 -Tag hang1-20261118 ONLY when no_debuggee, then existingremote arm/readback/Start3flush/reboot; Androidcompleted1→temporaryUEFIdebugboot. After capture archive, cancel/end/flush and Android. If shutdown hangs, preserve bounded evidence, avoid unbounded !stacks/!locks, emergencyreset only after confirmedflush; never restartliveKD. P1x remains installed throughout.

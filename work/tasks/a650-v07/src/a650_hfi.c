@@ -1,0 +1,117 @@
+#include "a650_hfi.h"
+
+#define HFI_RING_WORDS (ELISH_HFI_PAGE_BYTES / sizeof(ULONG))
+#define HFI_RING_MASK (HFI_RING_WORDS - 1u)
+#define HFI_HEADER_WORDS(word) (((word) >> 8) & 0xffu)
+
+typedef struct HfiQueueHeader {
+    ULONG enabled;
+    ULONG iova;
+    ULONG type;
+    ULONG words;
+    ULONG message_words;
+    ULONG dropped;
+    ULONG rx_watermark;
+    ULONG tx_watermark;
+    volatile ULONG rx_request;
+    ULONG tx_request;
+    volatile ULONG read;
+    volatile ULONG written;
+} HfiQueueHeader;
+
+typedef struct HfiTable {
+    ULONG version;
+    ULONG table_bytes;
+    ULONG first_header;
+    ULONG header_words;
+    ULONG queues;
+    ULONG active;
+    HfiQueueHeader queue[3];
+} HfiTable;
+
+C_ASSERT(FIELD_OFFSET(HfiTable, queue) == 24);
+C_ASSERT(sizeof(HfiQueueHeader) == 48);
+C_ASSERT(sizeof(HfiTable) == 168);
+
+void ElishInitHfiQueues(PVOID memory, ULONG iova)
+{
+    HfiTable *table = memory;
+    RtlZeroMemory(memory, ELISH_HFI_BYTES);
+    table->table_bytes = sizeof(*table);
+    table->first_header = FIELD_OFFSET(HfiTable, queue) / sizeof(ULONG);
+    table->header_words = sizeof(HfiQueueHeader) / sizeof(ULONG);
+    table->queues = table->active = RTL_NUMBER_OF(table->queue);
+
+    for (ULONG i = 0; i < table->queues; ++i) {
+        HfiQueueHeader *header = &table->queue[i];
+        header->enabled = 1;
+        header->iova = iova + (i + 1) * ELISH_HFI_PAGE_BYTES;
+        header->type = (10u << 8) | i;
+        header->words = HFI_RING_WORDS;
+        header->rx_watermark = header->tx_watermark = header->rx_request = 1;
+    }
+    KeMemoryBarrier();
+}
+
+NTSTATUS ElishWriteHfiCommand(PVOID memory, const ULONG *words, ULONG count)
+{
+    if (!memory || !words || !count || count > 0xffu || HFI_HEADER_WORDS(words[0]) != count)
+        return STATUS_INVALID_PARAMETER;
+
+    HfiQueueHeader *header = &((HfiTable *)memory)->queue[0];
+    const ULONG read = header->read;
+    const ULONG written = header->written;
+    const ULONG padded = (count + 3u) & ~3u;
+    if ((read | written) >= HFI_RING_WORDS || ((read | written) & 3u))
+        return STATUS_DATA_ERROR;
+    if (((read - written - 1u) & HFI_RING_MASK) < padded)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    KeMemoryBarrier();
+    volatile ULONG *ring = (ULONG *)((UCHAR *)memory + ELISH_HFI_PAGE_BYTES);
+    for (ULONG i = 0; i < count; ++i)
+        ring[(written + i) & HFI_RING_MASK] = words[i];
+    for (ULONG i = count; i < padded; ++i)
+        ring[(written + i) & HFI_RING_MASK] = 0xfafafafau;
+    KeMemoryBarrier();
+    header->written = (written + padded) & HFI_RING_MASK;
+    KeMemoryBarrier();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS ElishReadHfiResponse(PVOID memory, ULONG *words, ULONG capacity, ULONG *count)
+{
+    if (!memory || !words || !count)
+        return STATUS_INVALID_PARAMETER;
+
+    *count = 0;
+    HfiQueueHeader *header = &((HfiTable *)memory)->queue[1];
+    const ULONG read = header->read;
+    const ULONG written = header->written;
+    if ((read | written) >= HFI_RING_WORDS || ((read | written) & 3u))
+        return STATUS_DATA_ERROR;
+    const ULONG available = (written - read) & HFI_RING_MASK;
+    if (!available) {
+        header->rx_request = 1;
+        KeMemoryBarrier();
+        return STATUS_SUCCESS;
+    }
+
+    KeMemoryBarrier();
+    const volatile ULONG *ring = (ULONG *)((UCHAR *)memory + 2 * ELISH_HFI_PAGE_BYTES);
+    const ULONG first = ring[read];
+    const ULONG length = HFI_HEADER_WORDS(first);
+    const ULONG padded = (length + 3u) & ~3u;
+    if (!length || padded > available)
+        return STATUS_DATA_ERROR;
+    if (length > capacity)
+        return STATUS_BUFFER_TOO_SMALL;
+
+    words[0] = first;
+    for (ULONG i = 1; i < length; ++i)
+        words[i] = ring[(read + i) & HFI_RING_MASK];
+    KeMemoryBarrier();
+    header->read = (read + padded) & HFI_RING_MASK;
+    *count = length;
+    return STATUS_SUCCESS;
+}

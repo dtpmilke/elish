@@ -1,0 +1,148 @@
+diff --git a/chg-ctl5/src/elishbat.c b/chg-ctl6/src/elishbat.c
+index 02f6940..d00cf1c 100644
+--- a/chg-ctl5/src/elishbat.c
++++ b/chg-ctl6/src/elishbat.c
+@@ -19,6 +19,14 @@
+  *   5) E->Lock — KMUTEX вместо FAST_MUTEX: длинный I2C/SPMI не под fast mutex;
+  *   6) state 4 на выходе из TEMP_STOP; отчёт обновлён.
+  *
++ * chg-ctl6: точечные правки по вердикту verify-chg-ctl5 (разделы 1, 5, 6):
++ *   1) HwLock: STATUS_ABANDONED — успешный захват KMUTEX (владение уже передано);
++ *   2) ChgControl: после ChgCtlErr перед ChgRestore сначала подтверждённый
++ *      SetIclSafe(0x0A); не подтвердили — 0x1042=1 не пишем, ChgEnOff=1, повтор;
++ *   3) BatteryClassUnload: NTSTATUS проверяется; при ошибке HwFree не делаем
++ *      (Stop/Start возвращают ошибку, ресурсы остаются — утечка вместо UAF);
++ *   4) restore до проверки кабеля оставлен как в ctl5, разобран в REPORT.
++ *
+  * chg-ctl4: правки по разбору answer-verify-chg-ctl3.md (пп.2 (4)-(7), 3):
+  *   1) Stop/Start/PnP без бесконечных ожиданий: GuardSet без ZwFlushKey, WorkBusy с таймаутом,
+  *      квиесценция Ref перед MmUnmapIoSpace;
+@@ -241,8 +249,13 @@ static BOOLEAN HwQuiesce(PEXT E, ULONG Ms)
+ static BOOLEAN HwLock(PEXT E)
+ {
+     LARGE_INTEGER T;
++    NTSTATUS St;
+     T.QuadPart = -10 * 1000 * (LONGLONG)HW_LOCK_TIMEOUT_MS;
+-    return KeWaitForSingleObject(&E->Lock, Executive, KernelMode, FALSE, &T) == STATUS_SUCCESS;
++    St = KeWaitForSingleObject(&E->Lock, Executive, KernelMode, FALSE, &T);
++    /* chg-ctl6 п.1: для KMUTEX STATUS_ABANDONED означает, что владение уже
++       передано вызывающему. Это успешный захват: вызывающий обязан сделать
++       HwUnlock. Неуспех — только STATUS_TIMEOUT и прочие статусы. */
++    return St == STATUS_SUCCESS || St == STATUS_ABANDONED;
+ }
+ static VOID HwUnlock(PEXT E) { KeReleaseMutex(&E->Lock, FALSE); }
+ 
+@@ -656,18 +669,23 @@ static BOOLEAN SetIcl(PEXT E, ULONG Icl)
+ /* G10: после ChgCtlErr единственная разрешённая запись ICL — безопасные 0x0A.
+    chg-ctl4 п.2: в отличие от прежней версии делает read-back, как SetIcl; ChgCtlIcl=0x0A
+    ставится только после подтверждения. ChgCtlErr/ChgCtlState не сбрасываются: иначе
+-   управление само бы «вылечилось» после ошибки. */
+-static VOID SetIclSafe(PEXT E)
++   управление само бы «вылечилось» после ошибки.
++   chg-ctl6 п.2: возвращает TRUE только если 0x0A подтверждён (уже подтверждён
++   прошлой записью или read-back совпал). FALSE — запись не прошла/не подтверждена;
++   ChgControl в этом проходе не имеет права включать заряд 0x1042=1. */
++static BOOLEAN SetIclSafe(PEXT E)
+ {
+     ULONG Rd;
+-    if (!E->SpWrUsb || E->ChgCtlIcl == 0x0A) return;
+-    if (SpmiWrite(E->SpWrUsb, REG_ICL_CFG, 0x0A)) return;   /* запись не прошла — повторим */
++    if (E->ChgCtlIcl == 0x0A) return TRUE;   /* 0x0A уже подтверждён чтением */
++    if (!E->SpWrUsb) return FALSE;           /* окна нет — подтвердить нечем */
++    if (SpmiWrite(E->SpWrUsb, REG_ICL_CFG, 0x0A)) return FALSE;   /* запись не прошла — повторим */
+     E->ChgCtlWrites++;
+     if (SpmiRead(E, E->ApidUsb, REG_ICL_CFG, &Rd) || (Rd & 0xFF) != 0x0A) {
+         /* read-back не подтвердил 0x0A: не врём ChgCtlIcl, повторим на следующем проходе */
+-        return;
++        return FALSE;
+     }
+     E->ChgCtlIcl = 0x0A;
++    return TRUE;
+ }
+ /* Pet watchdog (0x1643=1). Нужен: WD_CFG 0x1651=0x62 включает BARK_WDOG_INT_EN (bit6)
+    и WDOG_TIMER_EN_ON_PLUGIN (bit1); bit5=1 — ГИПОТЕЗА: WDOG_TIMER_EN (загрузчик).
+@@ -777,6 +795,14 @@ static VOID ChgControl(PEXT E)
+        подтверждённого restore. */
+     if (!E->ChgTempCtl) {
+         if (E->ChgEnOff || E->TempState == 2) {
++            /* chg-ctl6 п.2: после ошибки ICL сначала подтверждаем безопасные 0x0A,
++               и только потом включаем заряд. Если 0x0A не подтверждён — 0x1042=1
++               в этом проходе не пишем, ChgEnOff остаётся 1, повтор на следующем. */
++            if (E->ChgCtlErr != CHG_ERR_NONE && !SetIclSafe(E)) {
++                E->ChgEnOff = TRUE;
++                E->ChgCtlState = 4;
++                return;
++            }
+             if (ChgRestore(E)) {
+                 E->ChgEnOff = FALSE;
+                 E->TempState = 0;
+@@ -853,8 +879,17 @@ static VOID ChgControl(PEXT E)
+            (TempSt 0/1). Выход из TEMP_STOP и restore 0x1042=1 обязаны произойти
+            ДО early-return по ChgCtlErr — иначе после ошибки ICL заряд остаётся
+            выключенным навсегда. Если restore не подтверждён — ChgEnOff=1,
+-           state 4 и повтор на следующем проходе. */
++           state 4 и повтор на следующем проходе.
++           chg-ctl6 п.2: после ошибки сначала SetIclSafe(0x0A) с read-back и только
++           при подтверждении — ChgRestore(0x1042=1). Иначе заряд включился бы с
++           неизвестным/старым ICL. При активном TEMP_STOP сюда не попадаем:
++           выше (TempSt==2) 0x1042=0 сохраняется. */
+         if (PrevTemp == 2 || E->ChgEnOff) {
++            if (E->ChgCtlErr != CHG_ERR_NONE && !SetIclSafe(E)) {
++                E->ChgEnOff = TRUE;
++                E->ChgCtlState = 4;
++                return;
++            }
+             if (ChgRestore(E)) {
+                 E->ChgEnOff = FALSE;
+                 E->ChgCtlState = (E->ChgCtlErr == CHG_ERR_NONE) ? 0 : 2;
+@@ -1126,7 +1161,19 @@ static NTSTATUS Start(PEXT E)
+             GuardSet(0);   /* chg-ctl5 п.2: то же для cleanup-ветки Start */
+             return STATUS_DEVICE_BUSY;
+         }
+-        if (E->Class) { BatteryClassUnload(E->Class); E->Class = NULL; }
++        if (E->Class) {
++            /* chg-ctl6 п.3: статус unload проверяем. При ошибке class может быть
++               ещё жив (callback возможен) — HwFree/MmUnmapIoSpace не делаем,
++               оставляем ресурсы и повторяем на следующем Start: утечка вместо UAF. */
++            St = BatteryClassUnload(E->Class);
++            if (!NT_SUCCESS(St)) {
++                DbgPrint("elishbat: BatteryClassUnload failed 0x%08X (Start cleanup), keep IO mapped\n", (ULONG)St);
++                E->StopFailed = TRUE;
++                GuardSet(0);
++                return STATUS_DEVICE_BUSY;
++            }
++            E->Class = NULL;
++        }
+         HwFree(E);
+     }
+     InterlockedExchange(&E->Ref, 0);   /* снять REF_STOP; активных входов уже нет */
+@@ -1180,6 +1227,7 @@ static BOOLEAN WaitWorkBusy(PEXT E, ULONG Ms)
+    GuardSet(0) сюда НЕ входит (в Stop нет Zw*): его делает DispPnp после возврата Stop. */
+ static BOOLEAN Stop(PEXT E)
+ {
++    NTSTATUS St;
+     if (!E->Started && !E->HwInited && !E->Class && !E->WorkBusy && !(E->Ref & REF_MASK)) return TRUE;
+     E->Started = FALSE;
+     /* chg-ctl5 п.3: REF_STOP до ожиданий. Work item, ещё не вошедший в HwEnter,
+@@ -1199,8 +1247,19 @@ static BOOLEAN Stop(PEXT E)
+     }
+     /* BatteryClassUnload и MmUnmapIoSpace (в HwFree) тоже без таймаута — это
+        внешние вызовы. Порядок не меняем: сначала quiesce, потом unload/unmap,
+-       иначе возможен callback на отмапленную память. */
+-    if (E->Class) { BatteryClassUnload(E->Class); E->Class = NULL; }
++       иначе возможен callback на отмапленную память.
++       chg-ctl6 п.3: если unload не успешен, class может быть ещё жив — HwFree/
++       MmUnmapIoSpace не вызываем, возвращаем FALSE (PnP оставит ресурсы, утечка
++       вместо UAF), повтор — на следующем Start. */
++    if (E->Class) {
++        St = BatteryClassUnload(E->Class);
++        if (!NT_SUCCESS(St)) {
++            DbgPrint("elishbat: BatteryClassUnload failed 0x%08X (Stop), keep IO mapped\n", (ULONG)St);
++            E->StopFailed = TRUE;
++            return FALSE;
++        }
++        E->Class = NULL;
++    }
+     HwFree(E);
+     E->StopFailed = FALSE;
+     return TRUE;

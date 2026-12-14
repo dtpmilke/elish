@@ -1,0 +1,8 @@
+--- a/Platforms/Xiaomi/elishPkg/Library/MemoryMapLib/MemoryMapLib.c
++++ b/Platforms/Xiaomi/elishPkg/Library/MemoryMapLib/MemoryMapLib.c
+@@ -35,3 +35,5 @@
+   {"GPU_GMU_CX_BLK",    0x02C7D000, 0x00002000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"GPU_CC",            0x02C90000, 0x0000A000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++  {"SM8250_GMU_CX",     0x03D7D000, 0x00002000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
++  {"SM8250_GPU_CC",     0x03D90000, 0x00009000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},
+   {"QUPV3_SSC_GSI",     0x05A00000, 0x000D0000, AddDev, MMAP_IO, UNCACHEABLE, MmIO,   NS_DEVICE},

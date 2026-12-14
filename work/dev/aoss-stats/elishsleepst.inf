@@ -1,0 +1,46 @@
+; elishsleepst: счётчики сна SM8250 (AOSS / RPMh stats), ТОЛЬКО ЧТЕНИЕ.
+; Xiaomi Pad 5 Pro (elish), Windows ARM64. WDM, ROOT\ELISHSLEEPST, demand-start.
+; Подпись/каталог — координатор; без подписанного каталога ставить
+; elishsleepst_system.cmd (через реестр, см. INSTALL.md).
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Prov%
+DriverVer   = 11/05/2026,1.0.0.0
+CatalogFile = elishsleepst.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Prov% = Std,NTarm64
+
+[Std.NTarm64]
+%Desc% = elishsleepst, ROOT\ELISHSLEEPST
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Desc%
+
+[SourceDisksFiles]
+elishsleepst.sys = 1
+
+[elishsleepst.NT]
+CopyFiles = elishsleepst.Copy
+
+[elishsleepst.Copy]
+elishsleepst.sys
+
+[elishsleepst.NT.Services]
+AddService = elishsleepst,0x00000002,elishsleepst.Svc
+
+[elishsleepst.Svc]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\elishsleepst.sys
+
+[Strings]
+Prov = "elish"
+Desc = "elish AOSS/RPMh sleep stats (read-only)"

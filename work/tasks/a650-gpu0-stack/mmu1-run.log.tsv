@@ -1,0 +1,4 @@
+8	PASS: unavailable MMU0 cannot mask healthy MMU1, class enumeration scoped to expected PDO
+9	PASS: MMU1 verified vote, CX/GX order, partial CX, no double vote, failed off retains lease until retry
+10	PASS: real board callbacks, APSS/service mocks, early CX off blocked before and after failed MMU1 off, drain and retire
+11	PASS: MMU1 v1 unique PDO, MMU0 rejection, duplicate, allocation failure, unavailable interface, malformed header, pending success/error, IRQL, balanced references

@@ -1,0 +1,20 @@
+# GMU memory owner on elish (offline, 2026-12-13)
+
+The owner behind the existing Windows graphics package is Qualcomm's private SMMU stack. The exact archived qcdx and qcsmmu candidate hashes were pinned and inspected; Windows E190 table enumeration shows no IORT, so there is no proved HAL mapping for this controller. This does not imply Windows lacks the IOMMU APIs or that qcsmmu never calls them. The qcsmmu binary imports the older IoGetIommuInterface, but its Qualcomm interface object is not a HAL PIOMMU_DMA_DOMAIN.
+
+| Item | Exact evidence |
+| --- | --- |
+| Device-interface class, enumeration only | GPU0 AML SMMUID and exact qcsmmu class GUID 9833C712-3292-4FFB-B0F4-2BD20E1F7F66. QCDX reads this through its parsed descriptor; no hardcoded class GUID in p2j image. |
+| Correct target | ACPI MMU1 has _HID QCOM2509 and _UID One. The archived full PnP identity is ACPI\VEN_QCOM&DEV_2509&SUBSYS_MTP08250&REV_0002\1. Distinguish from instance \0; archived class registry shows table values duplicated on both. |
+| GMU binding | AML GraphicsGmuPT index 3, 0x03030008; qcsmmu CTXI SID 5 / mask 0x0400 / bank 3 / owner 0x04. This is a declared mapping, not current DMA proof or an ACPI IORT InputMappingBase. |
+| Query v2 | Default built-in per p2j 0x194be0: C178BD17-15DC-4145-A907-61327EC6284D. WdfIoTargetQueryForInterface, Size 0x1a0, Version 2, InterfaceSpecificData NULL (p2j 0x265550/0x265560 and 0x2656b8-0x2656ec). AML SMMUINTERFACEID is all zero, so there is no override in this captured config. |
+| Query v1 | FBF4F730-5D06-4B12-A3E3-83BD94ED1A45, Size 0x198, Version 1, InterfaceSpecificData NULL (p2j 0x194bf0, 0x265778/0x26577c and 0x2657c4-0x2657f8). Exact qcsmmu-hupcf contains v1 only and registers it via WdfDeviceAddQueryInterface (KMDF +0x720 at 0x4100, called 0x7378; header Size/Version 0x7100/0x7108). |
+| Rundown | qcsmmu puts context at +0x08, Reference at +0x10 points 0x6ba0, Dereference +0x18 points 0x6c30. Hooks appear WPP-only in this binary; do not assume that of other versions or omit release. The standard query-only caller must dereference exactly once after success, synchronously before dropping file/target refs, with no retained vendor functions. QCDX destructor 0x2660e0 was inspected; an unambiguous generic +0x18 dereference call in that destructor was not established. |
+| GraphicsGmuPT code | p2j 0x29b5c4-0x29b730 selects by name, sets adapter+0x4158 to the provider-created object. Subsequent helper 0x2aac10 calls that object's indirect operation. Its x2 values here are range-sized values (0x01000000/0x5f000000/0x20000000), not selecting context bank 3. |
+
+Acceptance boundary: verify the exact active qcsmmu image, target instance and v1 query status/header without retaining the interface. This can establish presence only, never ownership or DMA readiness. The current supported plan is to leave page tables with the existing QCDX/qcsmmu pair and clear the power prerequisite first; on a future explicitly approved controlled run, require GMU page-table creation, mappings and flush on its own context, then positive firmware reads/HFI and clean drain. Without these observations, do not enable the custom Windows IOMMU backend or touch the bank. For a future HAL-backed implementation, firmware has to describe and Windows has to attest an exclusive stream assignment, independently of the QCA PCIe and GPU render streams.
+
+Verification: run `python -B verify.py`. No Windows target command, deployment or write made by this work.
+
+
+Additional exact QCDX evidence: the transport wrapper receives the parsed class GUID and calls IoRegisterPlugPlayNotification at 0x284eac with EventCategoryDeviceInterfaceChange (2), INCLUDE_EXISTING (1), and the class GUID as EventCategoryData. The import is at 0x14a1b0. It waits for the notified I/O target, then issues the typed WDF query. This is separate from the provider's interface-reference hook, and not an IORT/HAL enumeration. The unrelated destructor import at 0x14a350 is MmFreePagesFromMdl, not InterfaceDereference.

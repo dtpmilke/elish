@@ -1,0 +1,1 @@
+Get-WinEvent -FilterHashtable @{LogName='System'} -MaxEvents 100 | Where-Object { $_.TimeCreated -gt (Get-Date).AddMinutes(-30) } | Select-Object TimeCreated, ProviderName, Id, Message | Format-Table -Wrap

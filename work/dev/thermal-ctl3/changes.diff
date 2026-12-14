@@ -1,0 +1,153 @@
+--- a/src/elishtsens.c
++++ b/src/elishtsens.c
+@@ -33,8 +33,15 @@
+  * ThermTmax (макс. температура кластеров, милли°C), ThermCap (глобальная ступень 0..3),
+  * ThermState (Silver | Gold<<4 | Prime<<8; 0xFFFFFFFF = elishepss активен), ThermOverrides.
+  * Таймер KTIMER+DPC→work не гасится при погашенном экране (как и раньше): тик 1 с —
+  * удержание EPSS; чтение TSENS и журнал — каждый 2-й тик (раз в 2 с, как d4-tsens).
++ *
++ * thermal-ctl3 (исправление ложных ступеней): в StageUpdate отсутствовал case 0, поэтому
++ * ступень 0 попадала в default (ветку 3→2) и на холодном CPU сразу становилась 2 —
++ * отсюда Cap=2/State=0x222 при 36-48 °C и цикл 0→2→1→0 каждые 3 прохода (6 с). Case 0
++ * восстановлен. Big-маска исправлена на 0x7f80 (cpu-1-0..7, без gpuss-0). В Readings
++ * добавлена диагностика StageT_/StageRaw_/StageSrc_ (Silver/Gold/Prime): температура,
++ * из которой считался Stage, StageRaw и канал-источник максимума.
+  */
+ #include <ntddk.h>
+ 
+ #define TAG_POOL      'stse'
+@@ -64,12 +71,13 @@
+ /* защита от двух писателей (thermal-ctl2): elishepss должен быть отключён службой */
+ #define ELISHEPSS_START_DISABLED  4u      /* SERVICE_DISABLED: только тогда +0x320 наш */
+ #define THERMSTATE_EPSS_ACTIVE    0xFFFFFFFFu   /* ThermState: «elishepss активен» */
+ 
+-/* кластерные маски каналов tsens0 (live.dts): silver cpu-0-0..3 = ch1..4,
+-   big (gold+prime) cpu-1-0..7 = ch7..14 (elishtsens, карта каналов; live.dts:1100,1203) */
++/* кластерные маски каналов tsens0 (live.dts): silver cpu-0-0..3 = ch1..4 (0x1e),
++   big (gold+prime) cpu-1-0..7 = ch7..14 (0x7f80). gpuss-0 (ch15) в big НЕ входит:
++   это GPU-канал, а не CPU big-кластер (thermal-ctl3; было 0xff00 — ch8..15). */
+ #define CLS_SILVER_MASK   0x1eu
+-#define CLS_BIG_MASK      0xff00u
++#define CLS_BIG_MASK      0x7f80u
+ 
+ /* пороги ступеней (милли°C) и гистерезис; в DT trips critical/hot НЕТ (все passive),
+    115 °C = passive-trip 0x1c138; пороги silver 85/95 — НАШИ (не DT) */
+ #define T1_SILVER   85000L    /* НАШ порог (не DT): cpufreq-trip для silver в DT нет */
+@@ -266,10 +274,11 @@
+ /* Ступень потолка по температуре с гистерезисом (возврат −T_HYST).
+    0 = нет потолка, 1 = 2/3 базы, 2 = база/2, 3 = минимальная ступень LUT.
+    Вверх: ≥ T2 сразу — прыжок на нужную ступень (не по одной); T1..T2 — подтверждение
+    двумя проходами подряд (*Pend=1 на первом, применяем на втором). Вниз — по одной
+-   ступени, только ниже порога−T_HYST (как в thermal-ctl). */
+-static VOID StageUpdate(ULONG *St, ULONG *Pend, LONG T, LONG T1, LONG T2)
++   ступени, только ниже порога−T_HYST (как в thermal-ctl). Возвращает StageRaw этого
++   прохода — ровно то значение, по которому принималось решение (для диагностики). */
++static ULONG StageUpdate(ULONG *St, ULONG *Pend, LONG T, LONG T1, LONG T2)
+ {
+     ULONG raw = StageRaw(T, T1, T2);
+     if (raw > *St) {
+         if (raw >= 2) {              /* быстрый нагрев: сразу на нужную ступень */
+@@ -280,22 +289,30 @@
+             *Pend = 0;
+         } else {
+             *Pend = 1;               /* первый проход — ждём подтверждения */
+         }
+-        return;
++        return raw;
+     }
+     *Pend = 0;                       /* вверх не идём — цепочка подтверждения сброшена */
+     switch (*St) {
++    case 0:
++        /* thermal-ctl3: ступени нет — снижать нечего. Без этого case 0 попадал
++           в default (ветку 3→2) и на холодном CPU ставил *St=2: ложный Cap=2
++           при 36-48 °C, далее 2→1→0 и повтор — цикл ~6 с. */
++        break;
+     case 1:
+         if (T < T1 - T_HYST) *St = 0;
+         break;
+     case 2:
+         if (T < T2 - T_HYST) *St = 1;
+         break;
+-    default:   /* 3: минимальная частота */
++    case 3:   /* минимальная частота */
+         if (T < T_MINFREQ - T_HYST) *St = 2;
+         break;
+-    }
++    default:  /* вне 0..3 — состояние не трогаем */
++        break;
++    }
++    return raw;
+ }
+ static ULONG CapIndex(ULONG Stage, ULONG Base)
+ {
+     switch (Stage) {
+@@ -355,8 +372,10 @@
+     BOOLEAN AnyValid = FALSE, AnyReady = FALSE;
+     LONG ts = -273000, tb = -273000, gmax;
+     ULONG gstate;
+     BOOLEAN vs = FALSE, vb = FALSE;
++    LONG cs = -1, cb = -1;                        /* канал-источник максимума (tsens0) */
++    ULONG rawS = 0xFFFFFFFFu, rawB = 0xFFFFFFFFu; /* StageRaw прохода; 0xFFFFFFFF = нет данных */
+     for (t = 0; t < 2; t++) {
+         TCTRL *T = &E->Tc[t];
+         if (!T->Online) continue;
+         T->Ready = (Rd32(T->Tm, REG_TRDY) & TRDY_BIT) != 0;   /* Xiaomi: TRDY перед чтением */
+@@ -379,13 +398,13 @@
+                    сырые DWORD каналов и ValidMask — как есть (диагностика) */
+                 if (milli < T_MIN_VALID || milli > T_MAX_VALID) continue;
+                 /* максимумы кластеров tsens0: silver cpu-0-0..3, big cpu-1-0..7 */
+                 if (t == 0 && (CLS_SILVER_MASK & (1u << ch))) {
+-                    if (!vs || milli > ts) ts = milli;
++                    if (!vs || milli > ts) { ts = milli; cs = (LONG)ch; }
+                     vs = TRUE;
+                 }
+                 if (t == 0 && (CLS_BIG_MASK & (1u << ch))) {
+-                    if (!vb || milli > tb) tb = milli;
++                    if (!vb || milli > tb) { tb = milli; cb = (LONG)ch; }
+                     vb = TRUE;
+                 }
+             }
+         }
+@@ -394,13 +413,28 @@
+     WriteSz(E->RdKey, L"Status", AnyValid ? L"ok" : (AnyReady ? L"no-valid" : L"not-ready"));
+     E->TmaxS = ts; E->TmaxB = tb; E->TvalidS = vs; E->TvalidB = vb;
+ 
+     /* ступени: без валидной температуры состояние не меняем (нет данных о нагреве) */
+-    if (vs) StageUpdate(&E->Stage[0], &E->UpPend[0], ts, T1_SILVER, T2_SILVER);
++    if (vs) rawS = StageUpdate(&E->Stage[0], &E->UpPend[0], ts, T1_SILVER, T2_SILVER);
+     if (vb) {
+-        StageUpdate(&E->Stage[1], &E->UpPend[1], tb, T1_BIG, T2_BIG);
++        rawB = StageUpdate(&E->Stage[1], &E->UpPend[1], tb, T1_BIG, T2_BIG);
+         E->Stage[2] = E->Stage[1];   /* gold и prime греются одним кластером (DT cpu-1-*) */
+     }
++
++    /* диагностика thermal-ctl3: что именно пошло в Stage и от какого канала.
++       Пишем раз в проход (2 с), как остальной журнал, без ZwFlushKey.
++       StageT — милли°C (0 = нет валидных данных), StageRaw — 0..3
++       (0xFFFFFFFF = нет данных), StageSrc — индекс канала tsens0 0..15
++       (0xFFFFFFFF = нет данных). Gold/Prime идут от одного big-кластера. */
++    WriteDword(E->RdKey, L"StageT_Silver",   vs ? (ULONG)ts : 0);
++    WriteDword(E->RdKey, L"StageT_Gold",     vb ? (ULONG)tb : 0);
++    WriteDword(E->RdKey, L"StageT_Prime",    vb ? (ULONG)tb : 0);
++    WriteDword(E->RdKey, L"StageRaw_Silver", rawS);
++    WriteDword(E->RdKey, L"StageRaw_Gold",   rawB);
++    WriteDword(E->RdKey, L"StageRaw_Prime",  rawB);
++    WriteDword(E->RdKey, L"StageSrc_Silver", vs ? (ULONG)cs : 0xFFFFFFFFu);
++    WriteDword(E->RdKey, L"StageSrc_Gold",   vb ? (ULONG)cb : 0xFFFFFFFFu);
++    WriteDword(E->RdKey, L"StageSrc_Prime",  vb ? (ULONG)cb : 0xFFFFFFFFu);
+ 
+     /* журнал раз за проход, без ZwFlushKey; EPSS пишет EpssRewrite (каждый тик) */
+     gmax = -273000;
+     if (vs && ts > gmax) gmax = ts;
+--- a/src/build.sh
++++ b/src/build.sh
+@@ -14,7 +14,7 @@
+   -DPOOL_NX_OPTIN=1 -D_KERNEL_MODE \
+   /I$W/Include/$V/km/crt /I$W/Include/$V/km /I$W/Include/$V/shared /I$S/Include/$V/shared \
+   /Fo$OUT/ elishtsens.c
+ lld-link /DRIVER /SUBSYSTEM:NATIVE,10.0 /TSAWARE:NO /ENTRY:DriverEntry /MACHINE:ARM64 /NODEFAULTLIB /RELEASE /OPT:REF \
+-  /MAP:$OUT/elishtsens-tc2.map /OUT:$OUT/elishtsens-tc2.unsigned.sys $OUT/elishtsens.obj \
++  /MAP:$OUT/elishtsens-tc3.map /OUT:$OUT/elishtsens-tc3.unsigned.sys $OUT/elishtsens.obj \
+   $W/Lib/$V/km/ARM64/ntoskrnl.lib $W/Lib/$V/km/ARM64/hal.lib
+-ls -la $OUT/elishtsens-tc2.unsigned.sys
++ls -la $OUT/elishtsens-tc3.unsigned.sys

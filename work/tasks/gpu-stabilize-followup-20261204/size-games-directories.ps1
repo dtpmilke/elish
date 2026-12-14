@@ -1,0 +1,3 @@
+$ErrorActionPreference='Continue'
+function Measure-Tree([IO.DirectoryInfo]$root){$b=0L;$st=[Collections.Generic.Stack[IO.DirectoryInfo]]::new();$st.Push($root);while($st.Count){$d=$st.Pop();try{foreach($e in $d.EnumerateFileSystemInfos()){if($e.Attributes -band [IO.FileAttributes]::ReparsePoint){continue};if($e -is [IO.DirectoryInfo]){$st.Push($e)}else{$b+=$e.Length}}}catch{}};[pscustomobject]@{Path=$root.FullName;GiB=($b/1GB)}}
+Get-ChildItem -LiteralPath 'C:\Games' -Directory -Force | ForEach-Object {Measure-Tree $_} | Sort-Object GiB -Descending | Select-Object -First 25 | Format-Table Path,@{n='GiB';e={'{0:F3}' -f $_.GiB}} -AutoSize

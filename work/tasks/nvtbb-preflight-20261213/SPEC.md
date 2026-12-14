@@ -1,0 +1,1 @@
+13 декабря. Проверить .\collect.ps1 на ELISH_SERIAL Android elish, ожидать SHA256 nvtbb.sys и SYSTEM, UNMOUNTED. python -B settings.py читает только настройки тача. SYSTEM хранить только локально. Риск 1 запись на NTFS исключается ro,norecover, риск 2 несовместимость сборки требует ревью до подписи. Установка и загрузка исключены.

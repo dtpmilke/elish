@@ -1,0 +1,85 @@
+diff --git a/data/share/PcieInitDxe.c b/work/dev/wifi-u1/out/PcieInitDxe.c
+index e89d06f..a759194 100644
+--- a/data/share/PcieInitDxe.c
++++ b/work/dev/wifi-u1/out/PcieInitDxe.c
+@@ -3,7 +3,9 @@
+  * Последовательность та же, что в Windows-драйвере elishpcie (проверена на железе 2026-11-01):
+  * Linux pcie-qcom (1_9_0), phy-qcom-qmp-pcie (sm8250 gen3x1), gcc-sm8250, cnss2 WLAN_EN.
+  * MCFG ставится ТОЛЬКО если линк поднялся и на шине 1 есть устройство — иначе pci.sys
+- * не тронет выключенный контроллер. Итог пишется в переменную ElishPcie (BS|RT, volatile).
++ * не тронет выключенный контроллер. Итог пишется в переменную ElishPcie (BS|RT, volatile);
++ * U1: перед подъёмом PCIe WLAN_EN (GPIO20) опускается на 300 мс и поднимается снова;
++ * Res[4]/Res[5] — обратное чтение CFG/IO GPIO20 после включения (только чтение).
+  */
+ #include <Uefi.h>
+ #include <Library/UefiBootServicesTableLib.h>
+@@ -54,6 +56,11 @@ Poll(UINTN A, UINT32 Mask, UINT32 Want, UINTN Us)
+   return (R(A) & Mask) == Want;
+ }
+ 
++/* U1: обратное чтение GPIO20 после power-cycle — доказательство, что CFG/IO легли как задумано.
++ * Только чтение; поведение BringUp не меняет. */
++STATIC UINT32 mGpio20Cfg = 0xFFFFFFFF;
++STATIC UINT32 mGpio20Io  = 0xFFFFFFFF;
++
+ STATIC VOID
+ GpioOut(UINTN N, UINT32 Func, UINT32 Pull, BOOLEAN High)
+ {
+@@ -154,9 +161,18 @@ BringUp(UINT32 *Id)
+   GpioOut(79, 0, 1, FALSE);           /* PERST# в сбросе */
+   GpioIn(80, 1, 3);                   /* CLKREQ: pci_e0, pull-up */
+   GpioIn(81, 0, 3);                   /* WAKE: вход, pull-up */
+-  GpioOut(20, 0, 1, TRUE);            /* WLAN_EN */
++  /* U1: power-cycle WLAN-домена до любых обращений к чипу по PCIe.
++   * Тайминги как в elishpcie Mode 0x1000 (data\share\src\elishpcie\elishpcie.c:785-787):
++   * PERST# уже low → 10 мс → WLAN_EN low 300 мс → high. PERST# остаётся low до снятия в конце BringUp. */
++  Ms(10);
++  GpioOut(20, 0, 1, FALSE);           /* WLAN_EN low: CFG 0x201, IO 0 */
++  Ms(300);
++  GpioOut(20, 0, 1, TRUE);            /* WLAN_EN high — как раньше */
+   GpioOut(21, 0, 1, TRUE);            /* BT_EN (QCA6390, DT bt_qca6390 qca,bt-reset-gpio) */
+   Ms(100);
++  /* только чтение после high: что реально лежит в TLMM (ожидается 0x201 / 0x2) */
++  mGpio20Cfg = R(TLMMN + 20 * 0x1000);
++  mGpio20Io  = R(TLMMN + 20 * 0x1000 + 4);
+ 
+   C(GCC + 0x6b004, 1);                /* GDSC PCIE_0 */
+   if (!Poll(GCC + 0x6b004, 0x80000000u, 0x80000000u, 5000)) return 1;
+@@ -243,13 +259,15 @@ OnReadyToBoot(IN EFI_EVENT Event, IN VOID *Context)
+   EFI_ACPI_TABLE_PROTOCOL *Acpi;
+   ELISH_MCFG               T;
+   UINTN                    Key;
+-  UINT32                   Res[4];
++  UINT32                   Res[6];
+   EFI_STATUS               St = EFI_NOT_STARTED;
+   STATIC EFI_GUID          VarGuid = { 0x3f7b2c1e, 0x9a4d, 0x4e6b, { 0x8c, 0x55, 0xe1, 0x15, 0x0a, 0x7f, 0x0c, 0x01 } };
+ 
+   gBS->CloseEvent(Event);          /* ReadyToBoot может прийти несколько раз */
+ 
+   Res[1] = 0;
++  Res[4] = 0xFFFFFFFF;
++  Res[5] = 0xFFFFFFFF;
+   if (gST->ConOut != NULL) gST->ConOut->OutputString(gST->ConOut, L"elish PCIe0: start\r\n");
+   {
+     EFI_STATUS M1 = MapMmio(GCC, 0x1F0000), M2 = MapMmio(PARF, 0x10000), M3 = MapMmio(DBI, 0x200000);
+@@ -261,6 +279,8 @@ OnReadyToBoot(IN EFI_EVENT Event, IN VOID *Context)
+     }
+   }
+   Res[0] = BringUp(&Res[1]);
++  Res[4] = mGpio20Cfg;             /* обратное чтение CFG GPIO20 (ожидается 0x201) */
++  Res[5] = mGpio20Io;              /* обратное чтение IO GPIO20 (ожидается 0x2) */
+   {
+     UINT32 Smr = (Res[0] == 0) ? SmmuBypassPcie() : 0xFF;
+     CHAR16 Sm[80];
+@@ -288,8 +308,9 @@ OnReadyToBoot(IN EFI_EVENT Event, IN VOID *Context)
+   }
+   Res[3] = (UINT32)St;
+   {
+-    CHAR16 Msg[160];
+-    UnicodeSPrint(Msg, sizeof(Msg), L"elish PCIe0: step %u id %08x lnksta %08x mcfg %r\r\n", Res[0], Res[1], Res[2], St);
++    CHAR16 Msg[192];
++    UnicodeSPrint(Msg, sizeof(Msg), L"elish PCIe0: step %u id %08x lnksta %08x mcfg %r gpio20 cfg %08x io %08x\r\n",
++                  Res[0], Res[1], Res[2], St, Res[4], Res[5]);
+     if (gST->ConOut != NULL) gST->ConOut->OutputString(gST->ConOut, Msg);
+   }
+   gRT->SetVariable(L"ElishPcie", &VarGuid, EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,

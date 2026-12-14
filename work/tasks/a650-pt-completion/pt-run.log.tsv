@@ -1,0 +1,10 @@
+8	PASS: client 3, shuffled CB3, ten query failures before open, wrong attached CB2 rejected and closed
+9	PASS: reject noncoherent range in each of six positions before binding
+10	PASS: reject wrong base, short/wide extent, create flags, selector, attach flags and absent context/attachment before allocation
+11	PASS: powered MMU1, reset gate, five bad/partial tables, six allocation and six partial bind rollbacks
+12	PASS: lease loss and GAHB off block detach, CX loss after unbind retains pages and retries flush only
+13	PASS: partial close retains final MDL and resumes at the first remaining range
+14	PASS: six MDLs, assigned log/HFI, missing flush ACK, ambiguous detach, close retry, no double unbind, clean drain
+15	PASS v1 create/attach, 10 open failures, 6 reverse slot retries, retained/consumed detach and destroy, lost power after detach
+16	PASS v1 three parents, four fixed and two assigned children, 30 opening faults, 18 retained/consumed release cases
+17	PASS 6 exact MDL/view refusals, 19 TLB observation faults, no stale ACK, no early free or repeated unbind

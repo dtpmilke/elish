@@ -1,0 +1,1 @@
+Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-15)} | Select-Object TimeCreated, Id, ProviderName, LevelDisplayName, Message | Select-Object -First 20 | Format-Table -AutoSize -Wrap

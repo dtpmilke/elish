@@ -1,0 +1,47 @@
+; elishgpu: read-only, gated MMIO observer for the Adreno 650 / SM8250 GPU
+; block on Xiaomi Pad 5 Pro (elish), Windows ARM64 26100.4343 / 26100.4349.
+; WDM, root-enumerated ROOT\ELISHGPU, demand-start.
+; Signing/catalog is done by the coordinator; without a signed catalog use
+; elishgpu_system.cmd (registry install) as described in INSTALL.md.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Prov%
+DriverVer   = 11/06/2026,1.0.0.0
+CatalogFile = elishgpu.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Prov% = Std,NTarm64
+
+[Std.NTarm64]
+%Desc% = elishgpu, ROOT\ELISHGPU
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Desc%
+
+[SourceDisksFiles]
+elishgpu.sys = 1
+
+[elishgpu.NT]
+CopyFiles = elishgpu.Copy
+
+[elishgpu.Copy]
+elishgpu.sys
+
+[elishgpu.NT.Services]
+AddService = elishgpu,0x00000002,elishgpu.Svc
+
+[elishgpu.Svc]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\elishgpu.sys
+
+[Strings]
+Prov = "elish"
+Desc = "elish GPU MMIO observer (read-only, gated)"

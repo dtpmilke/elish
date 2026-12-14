@@ -1,0 +1,235 @@
+#include "elish_gmu_pt.h"
+#include "a650_hfi.h"
+
+/* Serialized by the board port. No IO or power transition in pin/unpin. */
+static NTSTATUS PtPin(PVOID ctx,PDEVICE_OBJECT pdo,ULONG sid,ULONG bank)
+{
+    ElishGmuPt *m=ctx;
+    if (!m->initialized || m->pinned || m->count || m->table.lease ||
+        KeGetCurrentIrql()!=PASSIVE_LEVEL || !m->power->ready ||
+        pdo!=m->power->binding.pdo || sid!=ELISH_GMU_KERNEL_SID || bank!=ELISH_GMU_KERNEL_CB)
+        return STATUS_INVALID_DEVICE_STATE;
+    NTSTATUS st=m->owner.pin(m->owner.context,pdo,sid,bank);
+    if (st==STATUS_SUCCESS) m->pinned=TRUE;
+    return st;
+}
+static NTSTATUS PtUnpin(PVOID ctx)
+{
+    ElishGmuPt *m=ctx;
+    if (!m->pinned || m->count || m->table.lease || m->power->active ||
+        KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_DEVICE_BUSY;
+    NTSTATUS st=m->owner.unpin(m->owner.context);
+    if (st==STATUS_SUCCESS) m->pinned=FALSE;
+    return st;
+}
+static BOOLEAN PtReady(const ElishGmuPt *m,PVOID vote)
+{
+    const ElishMmu1Power *p=m->power;
+    return m->initialized && m->pinned && KeGetCurrentIrql()==PASSIVE_LEVEL &&
+        p->ready && p->cx_ready && p->active && !p->busy && p->file && vote &&
+        vote==p->held.Context && vote==p->binding.mmu_context &&
+        p->pt.bind==m->owner.expected.bind && p->pt.unbind==m->owner.expected.unbind &&
+        p->pt.flush==m->owner.expected.flush &&
+        m->owner.power_held(m->owner.context,vote)==TRUE &&
+        ElishSampleMmuBus(m->bus,vote) && m->reset_held(m->reset_owner);
+}
+static BOOLEAN PtLayout(const ElishPtTable *t)
+{
+    if (!t->lease || !t->table || t->sid!=ELISH_GMU_KERNEL_SID || t->bank!=ELISH_GMU_KERNEL_CB)
+        return FALSE;
+    /* Only the reviewed, non-secure GraphicsGmuPT profile. */
+    if (t->base || t->bytes!=ELISH_GMU_UNCACHED_END || t->createFlags ||
+        t->selector!=4 || t->attachFlags || !t->bankContext || !t->attachment)
+        return FALSE;
+    for (ULONG i=0;i<ELISH_GMU_MAP_COUNT;i++) {
+        const ElishPtRange *r=&t->ranges[i];
+        if (!r->object || r->va>MAXULONG || r->coherent!=TRUE) return FALSE;
+        for (ULONG j=0;j<i;j++) if (r->object==t->ranges[j].object) return FALSE;
+        if (i<ELISH_GMU_CACHE_SPANS &&
+            (r->va!=ElishGmuCache[i].va || r->bytes!=ElishGmuCache[i].bytes)) return FALSE;
+    }
+    return t->ranges[3].va==ELISH_GMU_DUMMY_IOVA && t->ranges[3].bytes==ELISH_GMU_PAGE_BYTES &&
+        t->ranges[4].bytes==ELISH_GMU_LOG_BYTES && t->ranges[5].bytes==ELISH_HFI_BYTES &&
+        ElishValidateGmuBootIovas((ULONG)t->ranges[5].va,(ULONG)t->ranges[4].va);
+}
+static void PtDrop(ElishPtPage *page)
+{
+    if (page->cpu) MmUnmapLockedPages(page->cpu,page->mdl);
+    if (page->mdl) {
+        MmFreePagesFromMdl(page->mdl);
+        ExFreePool(page->mdl);
+    }
+    RtlZeroMemory(page,sizeof(*page));
+}
+static NTSTATUS PtMap(ElishGmuPt *m,ULONG va,SIZE_T size,PVOID *cpu,PVOID *token,
+                      ULONGLONG *assigned,ElishGmuBuffer kind)
+{
+    if (!cpu || !token) return STATUS_INVALID_PARAMETER;
+    *cpu=NULL;
+    *token=NULL;
+    if (assigned) *assigned=0;
+    PVOID vote=m->power->held.Context;
+    ULONG i=m->count;
+    if (!PtReady(m,vote) || m->draining || i>=ELISH_GMU_MAP_COUNT ||
+        (i && !m->pages[i-1].bound) ||
+        (assigned ? !((i==4 && kind==ElishGmuLog) || (i==5 && kind==ElishGmuHfi)) : i>=4))
+        return STATUS_INVALID_DEVICE_STATE;
+    ElishPtPage *page=&m->pages[i];
+    if (!i) {
+        NTSTATUS st=m->owner.open(m->owner.context,vote,&m->table);
+        if (!m->table.lease) {
+            RtlZeroMemory(&m->table,sizeof(m->table));
+            return st==STATUS_SUCCESS ? STATUS_DEVICE_CONFIGURATION_ERROR : st;
+        }
+        /* Publish a cleanup token before validation or allocation can fail. */
+        m->count=1;
+        *token=page;
+        if (st!=STATUS_SUCCESS) return st;
+        if (!PtLayout(&m->table)) return STATUS_DEVICE_CONFIGURATION_ERROR;
+    } else {
+        ++m->count;
+        *token=page;
+    }
+    const ElishPtRange *r=&m->table.ranges[i];
+    if (r->bytes!=size || (!assigned && r->va!=va)) return STATUS_INVALID_PARAMETER;
+    PHYSICAL_ADDRESS low={0},high={0},skip={0};
+    high.QuadPart=MAXLONGLONG;
+    page->mdl=MmAllocatePagesForMdlEx(low,high,skip,size,MmCached,MM_ALLOCATE_FULLY_REQUIRED);
+    if (!page->mdl) return STATUS_INSUFFICIENT_RESOURCES;
+    if (MmGetMdlByteOffset(page->mdl) || MmGetMdlByteCount(page->mdl)!=size)
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    page->cpu=MmMapLockedPagesSpecifyCache(page->mdl,KernelMode,MmCached,NULL,FALSE,
+                                          NormalPagePriority | MdlMappingNoExecute);
+    if (!page->cpu) return STATUS_INSUFFICIENT_RESOURCES;
+    if (!PtReady(m,vote)) return STATUS_INVALID_DEVICE_STATE;
+    page->dirty=TRUE;
+    NTSTATUS st=m->power->pt.bind(r->object,page->mdl);
+    if (st!=STATUS_SUCCESS) {
+        page->ambiguous=TRUE;
+        return st;
+    }
+    page->bound=TRUE;
+    if (assigned) *assigned=r->va;
+    *cpu=page->cpu;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS PtFixed(PVOID ctx,ULONG va,SIZE_T size,PVOID *cpu,PVOID *token)
+{
+    return PtMap(ctx,va,size,cpu,token,NULL,ElishGmuLog);
+}
+static NTSTATUS PtInternal(PVOID ctx,ElishGmuBuffer kind,SIZE_T size,ULONGLONG *va,
+                           PVOID *cpu,PVOID *token)
+{
+    if (!va) return STATUS_INVALID_PARAMETER;
+    return PtMap(ctx,0,size,cpu,token,va,kind);
+}
+static NTSTATUS PtFlush(ElishGmuPt *m,PVOID vote)
+{
+    if (!PtReady(m,vote)) return STATUS_INVALID_DEVICE_STATE;
+    KeMemoryBarrier();
+    NTSTATUS st=m->power->pt.flush(m->table.table);
+    if (st!=STATUS_SUCCESS) return st;
+    BOOLEAN observed=FALSE;
+    st=m->owner.confirm(m->owner.context,vote,m->table.table,&observed);
+    if (st!=STATUS_SUCCESS) return st;
+    return observed==TRUE && PtReady(m,vote) ? STATUS_SUCCESS : STATUS_INVALID_DEVICE_STATE;
+}
+static NTSTATUS PtSyncActive(PVOID ctx,PVOID vote,BOOLEAN *completed)
+{
+    ElishGmuPt *m=ctx;
+    if (!completed) return STATUS_INVALID_PARAMETER;
+    *completed=FALSE;
+    if (m->draining || m->count!=ELISH_GMU_MAP_COUNT) return STATUS_INVALID_DEVICE_STATE;
+    for (ULONG i=0;i<m->count;i++) if (!m->pages[i].bound) return STATUS_INVALID_DEVICE_STATE;
+    NTSTATUS st=PtFlush(m,vote);
+    if (st==STATUS_SUCCESS) *completed=TRUE;
+    return st;
+}
+static NTSTATUS PtUnmapActive(PVOID ctx,PVOID vote,PVOID token,BOOLEAN *completed)
+{
+    ElishGmuPt *m=ctx;
+    if (!completed) return STATUS_INVALID_PARAMETER;
+    *completed=FALSE;
+    if (!PtReady(m,vote) || !m->count || token!=&m->pages[m->count-1])
+        return STATUS_INVALID_DEVICE_STATE;
+    m->draining=TRUE;
+    ElishPtPage *page=token;
+    PVOID object=m->table.ranges[m->count-1].object;
+    if (page->ambiguous) {
+        BOOLEAN bound=0xff;
+        NTSTATUS st=m->owner.resolve(m->owner.context,object,page->mdl,&bound);
+        if (st!=STATUS_SUCCESS) return st;
+        if (bound>1 || !PtReady(m,vote)) return STATUS_INVALID_DEVICE_STATE;
+        page->bound=bound;
+        page->ambiguous=FALSE;
+    }
+    if (page->bound) {
+        NTSTATUS st=m->power->pt.unbind(object);
+        if (st!=STATUS_SUCCESS) {
+            page->ambiguous=TRUE;
+            return st;
+        }
+        page->bound=FALSE;
+    }
+    if (page->dirty) {
+        NTSTATUS st=PtFlush(m,vote);
+        if (st!=STATUS_SUCCESS) return st;
+        page->dirty=FALSE;
+    }
+    if (m->count==1) {
+        if (!PtReady(m,vote)) return STATUS_INVALID_DEVICE_STATE;
+        NTSTATUS st=m->owner.close(m->owner.context,m->table.lease);
+        if (st!=STATUS_SUCCESS) return st;
+        RtlZeroMemory(&m->table,sizeof(m->table));
+    }
+    PtDrop(page);
+    if (!--m->count) m->draining=FALSE;
+    *completed=TRUE;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS PtSync(PVOID ctx)
+{
+    ElishGmuPt *m=ctx;
+    BOOLEAN done=FALSE;
+    return PtSyncActive(m,m->power->held.Context,&done);
+}
+static NTSTATUS PtUnmap(PVOID ctx,PVOID token)
+{
+    ElishGmuPt *m=ctx;
+    BOOLEAN done=FALSE;
+    return PtUnmapActive(m,m->power->held.Context,token,&done);
+}
+NTSTATUS ElishInitPtBoardLocked(ElishPtBoard *b,const ElishPlatformGrant *g,
+    const ElishMmu1Binding *binding,const ElishPtOwner *owner,ElishDdrOwner *ledger,
+    ElishApssWdk *apss,const ElishConfigVotes *votes,const ElishConfigService *service)
+{
+    if (!b || b->pt.initialized || !g || !binding || !owner || !owner->context ||
+        !owner->expected.bind || !owner->expected.unbind || !owner->expected.flush ||
+        !owner->pin || !owner->unpin || !owner->open || !owner->close ||
+        !owner->resolve || !owner->confirm || !owner->power_held ||
+        !g->reset_owner || !g->reset_held || g->log || g->hfi)
+        return STATUS_INVALID_PARAMETER;
+    ElishGmuPt *m=&b->pt;
+    ElishGmuProvider p={binding->pdo,
+        {m,ELISH_GMU_KERNEL_SID,ELISH_GMU_KERNEL_CB,PtFixed,PtSync,PtUnmap,PtInternal},
+        PtPin,PtUnpin,PtSyncActive,PtUnmapActive};
+    NTSTATUS st=ElishInitMmu1BoardLocked(&b->board,g,binding,&p,ledger,apss,votes,service);
+    if (st==STATUS_SUCCESS) {
+        m->power=&b->board.power;
+        m->bus=&b->board.source.grant.power;
+        m->owner=*owner;
+        m->reset_owner=g->reset_owner;
+        m->reset_held=g->reset_held;
+        m->initialized=TRUE;
+    }
+    return st;
+}
+NTSTATUS ElishRetirePtBoardLocked(ElishPtBoard *b)
+{
+    if (!b || !b->pt.initialized) return STATUS_INVALID_DEVICE_STATE;
+    if (InterlockedCompareExchange(&b->board.source.refs,0,0) ||
+        b->pt.pinned || b->pt.count || b->pt.table.lease) return STATUS_DEVICE_BUSY;
+    NTSTATUS st=ElishRetireMmu1BoardLocked(&b->board);
+    if (st==STATUS_SUCCESS) RtlZeroMemory(&b->pt,sizeof(b->pt));
+    return st;
+}

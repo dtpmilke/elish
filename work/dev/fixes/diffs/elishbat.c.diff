@@ -1,0 +1,74 @@
+--- /mnt/c/elish-pc/data/share/src/elishbat/elishbat.c	2026-11-04 09:51:12.315483400 +0400
++++ elishbat/elishbat.c	2026-11-05 01:30:38.534524400 +0400
+@@ -57,7 +57,8 @@
+ DRIVER_INITIALIZE DriverEntry;
+ static UNICODE_STRING gReg;
+ 
+-/* Защита от цикла падений: Guard=1 пишется до запуска железа и снимается после 3 удачных опросов.
++/* Защита от цикла падений: Guard=1 пишется до запуска железа и снимается после 3 ПОДРЯД удачных опросов
++   (удачный = Refresh реально прочитал обе ячейки в этом цикле, Cell[0].Ok && Cell[1].Ok; неудача сбрасывает счётчик).
+    Если при старте Guard уже 1 — прошлый запуск уронил систему, устройство не стартует (сброс: Guard=0). */
+ static ULONG GuardGet(VOID)
+ {
+@@ -182,7 +183,7 @@
+ }
+ 
+ /* ---------------- опрос ---------------- */
+-static VOID ReadCell(BUS *B, CELL *C)
++static BOOLEAN ReadCell(BUS *B, CELL *C)
+ {
+     USHORT V;
+     CELL N = *C;
+@@ -196,24 +197,30 @@
+     Ok &= ReadWord(B, 0x06, &N.Temp);
+     if (!C->Ok || !C->Dc) { if (ReadWord(B, 0x3C, &V)) N.Dc = V; }
+     if (ReadWord(B, 0x2A, &V)) N.Cycles = V;
+-    if (Ok && N.Soc <= 100 && N.Mv > 2500 && N.Mv < 5000 && N.Fcc) { N.Ok = TRUE; N.Fail = 0; *C = N; }
+-    else if (++C->Fail >= 4) C->Ok = FALSE;   /* разовый сбой шины — держим прошлые значения */
++    if (Ok && N.Soc <= 100 && N.Mv > 2500 && N.Mv < 5000 && N.Fcc) { N.Ok = TRUE; N.Fail = 0; *C = N; return TRUE; }
++    if (++C->Fail >= 4) C->Ok = FALSE;   /* разовый сбой шины — держим прошлые значения */
++    return FALSE;
+ }
+-static VOID Refresh(PEXT E, BOOLEAN Force)
++static BOOLEAN Refresh(PEXT E, BOOLEAN Force)
+ {
+     LARGE_INTEGER Now;
+     ULONG V;
++    BOOLEAN Ok0, Ok1;
+     Now.QuadPart = (LONGLONG)KeQueryInterruptTime();   /* не системное время: NTP его двигает */
+-    if (!Force && E->DispOff && E->Stamp.QuadPart) return;   /* дисплей выключен — отдаём кэш */
++    if (!Force && E->DispOff && E->Stamp.QuadPart) return E->Cell[0].Ok && E->Cell[1].Ok;   /* дисплей выключен — отдаём кэш */
+     ExAcquireFastMutex(&E->Lock);
+     if (Force || Now.QuadPart - E->Stamp.QuadPart > 2 * 10000000LL) {
+-        ReadCell(&E->Bus[0], &E->Cell[0]);
+-        ReadCell(&E->Bus[1], &E->Cell[1]);
++        Ok0 = ReadCell(&E->Bus[0], &E->Cell[0]);
++        Ok1 = ReadCell(&E->Bus[1], &E->Cell[1]);
+         if (!SpmiRead(E, E->ApidUsb, 0x10, &V)) E->Online = (V & 0x10) != 0;
+         if (!SpmiRead(E, E->ApidChg, 0x06, &V)) E->ChgState = V & 7;
+         E->Stamp = Now;
++    } else {
++        Ok0 = E->Cell[0].Ok;
++        Ok1 = E->Cell[1].Ok;
+     }
+     ExReleaseFastMutex(&E->Lock);
++    return Ok0 && Ok1;
+ }
+ static ULONG MwH(ULONG MaH) { return MaH * NOMINAL_MV / 1000; }
+ 
+@@ -335,10 +342,13 @@
+     ULONG D, F, R, Mv, T, Cy, S;
+     LONG Mw, Amw;
+     UNREFERENCED_PARAMETER(Dev);
+-    Refresh(E, TRUE);
++    if (Refresh(E, TRUE) && E->Cell[0].Ok && E->Cell[1].Ok) {
++        if (E->GoodPolls < 3 && ++E->GoodPolls == 3) GuardSet(0);
++    } else {
++        E->GoodPolls = 0;   /* неудача — серия обнуляется */
++    }
+     Totals(E, &D, &F, &R, &Mv, &Mw, &Amw, &T, &Cy);
+     S = PowerState(E, Mw, R, F);
+-    if (E->GoodPolls < 3 && ++E->GoodPolls == 3) GuardSet(0);
+     if (E->Class && (S != E->LastState || (F && (R * 100 / F) != E->LastCap))) {
+         E->LastState = S; E->LastCap = F ? R * 100 / F : 0;
+         BatteryClassStatusNotify(E->Class);

@@ -1,0 +1,356 @@
+--- /mnt/c/elish-pc/work/dev/chg-probe3/src/elishbat.c	2026-11-05 20:50:13.015089500 +0400
++++ src/elishbat.c	2026-11-05 21:42:08.876269400 +0400
+@@ -4,8 +4,9 @@
+  * Две ячейки, у каждой свой TI bq27z561 (I2C 0x55): «master» на GPIO36 SDA / GPIO37 SCL (QUP1 SE13),
+  * «slave» на GPIO28 SDA / GPIO29 SCL (QUP0 SE0). QUP без PEP не работает, поэтому I2C программный
+  * (open-drain через OE, подтяжки на плате). Из счётчиков только читаем стандартные регистры.
+- * Зарядка: PM8150B (SID2) через SPMI observer — USBIN INT_RT_STS (0x1310) бит 4 = кабель,
+- * CHGR BATTERY_CHARGER_STATUS_1 (0x1006) биты 2:0: 1..4 заряд, 5 завершён, 7 выключен.
++ * Зарядка: PM8150B (SID2) через SPMI — чтение observer, запись chnls (EXT_WRITEL).
++ * USBIN INT_RT_STS (0x1310) бит 4 = кабель, APSD_RESULT (0x1308) = тип, CHGR STATUS_1 (0x1006) = фаза.
++ * Управление ICL 0x1370 по типу зарядника + watchdog pet 0x1643 + температурный контроль.
+  * Windows видит одну батарею: ёмкости в мВт·ч при номинале 3,87 В на ячейку, мощность — сумма I*V ячеек.
+  */
+ #include <ntddk.h>
+@@ -20,9 +21,29 @@
+ #define TLMM_S        0x0F500000ull
+ #define SPMI_CORE     0x0C440000ull
+ #define SPMI_CORE_SZ  0x1100
++#define SPMI_CHNLS    0x0C600000ull
++#define SPMI_CHNLS_SZ 0x2000000
+ #define SPMI_OBS      0x0E600000ull
+ #define SPMI_OBS_SZ   0x100000
+ 
++/* SMB5 регистры (PM8150B SID2, адреса внутри PMIC) */
++#define REG_APSD_RESULT   0x1308   /* APSD_RESULT_STATUS_REG: тип зарядника */
++#define REG_APSD_STATUS   0x1307   /* APSD_STATUS_REG: bit0 = APSD_DONE */
++#define REG_USBIN_RT      0x1310   /* USBIN INT_RT_STS: bit4 = plugin */
++#define REG_ICL_CFG       0x1370   /* USBIN_CURRENT_LIMIT_CFG_REG */
++#define REG_CHG_EN        0x1042   /* CHARGING_ENABLE_CMD_REG: bit0 = enable */
++#define REG_CHG_STATUS    0x1006   /* BATTERY_CHARGER_STATUS_1_REG */
++#define REG_WD_PET        0x1643   /* BARK_BITE_WDOG_PET_REG: bit0 = pet */
++/* Коды ошибок ChgCtlErr */
++#define CHG_ERR_NONE      0
++#define CHG_ERR_SPMI      1   /* ошибка SPMI-записи */
++#define CHG_ERR_VERIFY    2   /* чтение назад не совпало */
++/* Температурные пороги (дека-градусы C, из fuel gauge: TempReg - 2731) */
++#define TEMP_ICL_TH       430    /* >=43.0 C -> ICL 0x0A */
++#define TEMP_STOP_TH      470    /* >=47.0 C -> стоп заряда */
++#define TEMP_COLD_TH      20     /* <2.0 C -> стоп заряда */
++#define TEMP_HYST         30     /* гистерезис 3 C */
++
+ typedef struct { volatile ULONG *Sda, *Scl; ULONG SvSda, SvScl; } BUS;
+ 
+ typedef struct {
+@@ -38,8 +59,8 @@
+     ULONG          Tag;
+     BUS            Bus[2];
+     PUCHAR         Map[4];
+-    PUCHAR         SpCore, SpObs;
+-    ULONG          ApidChg, ApidUsb;
++    PUCHAR         SpCore, SpObs, SpChnls;
++    ULONG          ApidChg, ApidUsb, ApidMisc;
+     FAST_MUTEX     Lock;
+     CELL           Cell[2];
+     BOOLEAN        Online;
+@@ -55,6 +76,19 @@
+     ULONG          ChgDump;     /* 1 = проба зарядника: чтение SID2 в таймере опроса */
+     ULONG          ChgDumpN;    /* сделано проходов пробы */
+     LARGE_INTEGER  ChgDumpLast; /* interrupt time прохода — пауза CHG_DUMP_GAP с */
++    /* chg-ctl: управление зарядкой */
++    ULONG          ChgCtl;      /* 0 = только чтение, 1 = управление */
++    ULONG          ChgIclMax;   /* макс. ICL, ед. 50 мА */
++    ULONG          ChgIclForce; /* !=0 — принудительное значение ICL */
++    ULONG          ChgTempCtl;  /* 0 = выкл, 1 = температурный ограничитель */
++    ULONG          ChgCtlErr;   /* код ошибки (CHG_ERR_*) */
++    ULONG          ChgCtlIcl;   /* последнее записанное значение ICL */
++    ULONG          ChgCtlType;  /* последний определённый тип зарядника */
++    ULONG          ChgCtlState; /* состояние: 0=IDLE, 1=ACTIVE, 2=ERROR, 3=TEMP_STOP */
++    ULONG          ChgCtlWrites;/* счётчик записей в PMIC */
++    ULONG          TempState;   /* 0=OK, 1=ICL_LIMIT, 2=STOP */
++    BOOLEAN        LastPlugin;  /* предыдущее состояние USBIN plugin */
++    BOOLEAN        NeedInit;    /* нужно инициализировать ICL при новом подключении */
+ } EXT, *PEXT;
+ 
+ DRIVER_INITIALIZE DriverEntry;
+@@ -181,8 +215,12 @@
+     return Ok;
+ }
+ 
+-/* ---------------- SPMI (только чтение) ---------------- */
+-/* Единственный opcode — EXT_READL 1 байт: (1<<27)|((addr&0xFF)<<4). Записи в регистры PMIC нет. */
++/* ---------------- SPMI (чтение + запись) ---------------- */
++/* Чтение: EXT_READL opcode=1, observer-канал (SpObs), окно 0x80*APID.
++   Запись: EXT_WRITEL opcode=0, RW-канал (SpChnls), окно 0x10000*APID.
++   Формат команды v5 (fmt_cmd_v2): (opc<<27)|((addr&0xFF)<<4)|(bc&0x7).
++   Доказательство: spmi-pmic-arb.c:1028 pmic_arb_fmt_cmd_v2, :69 PMIC_ARB_OP_EXT_WRITEL=0,
++   :1007 offset_v5 CHANNEL_RW = 0x10000*apid. Data -> WDATA0 (offset 0x10) до команды. */
+ static int SpmiReadSt(PEXT E, ULONG Apid, ULONG Addr, ULONG *Out, ULONG *StOut)
+ {
+     ULONG Off = 0x80 * Apid, St = 0, i;
+@@ -199,6 +237,25 @@
+ {
+     return SpmiReadSt(E, Apid, Addr, Out, NULL);
+ }
++/* Запись 1 байта через RW-канал SPMI PMIC-арбитра (v5).
++   Окно: SpChnls + 0x10000*Apid. WDATA0 = +0x10, CMD = +0x00, STATUS = +0x08. */
++static int SpmiWriteSt(PEXT E, ULONG Apid, ULONG Addr, ULONG Val, ULONG *StOut)
++{
++    ULONG Off = 0x10000 * Apid, St = 0, i;
++    volatile ULONG *W;
++    if (!E->SpChnls || Apid == 0xFFFFFFFF || Off + 0x20 > SPMI_CHNLS_SZ) return -1;
++    W = (volatile ULONG *)(E->SpChnls + Off);
++    W[4] = Val & 0xFF;                                /* WDATA0: данные */
++    W[0] = ((Addr & 0xFF) << 4);                      /* EXT_WRITEL opcode=0, 1 байт */
++    for (i = 0; i < 1000; i++) { St = W[2]; if (St & 1) break; KeStallExecutionProcessor(1); }
++    if (StOut) *StOut = St;
++    if (!(St & 1) || (St & 0xE)) return -1;
++    return 0;
++}
++static int SpmiWrite(PEXT E, ULONG Apid, ULONG Addr, ULONG Val)
++{
++    return SpmiWriteSt(E, Apid, Addr, Val, NULL);
++}
+ static ULONG FindApid(PEXT E, ULONG Ppid)
+ {
+     ULONG A, Mp;
+@@ -265,7 +322,7 @@
+ {
+     ULONG S = 0;
+     if (E->Online) S |= BATTERY_POWER_ON_LINE;
+-    if (E->Online && E->ChgState >= 1 && E->ChgState <= 4 && Mw > 0) S |= BATTERY_CHARGING;
++    if (E->Online && E->ChgState >= 1 && E->ChgState <= 4) S |= BATTERY_CHARGING;
+     else if (!E->Online || Mw < -50) S |= BATTERY_DISCHARGING;
+     if (!E->Online && Full && Rem * 100 < Full * 3) S |= BATTERY_CRITICAL;
+     return S;
+@@ -425,6 +482,143 @@
+     if (E->ChgDumpN >= CHG_DUMP_MAX) { E->ChgDump = 0; RegSetVal(L"ChgDump", REG_DWORD, &E->ChgDump, sizeof(E->ChgDump)); }
+ }
+ 
++/* ---------------- управление зарядкой (chg-ctl) ---------------- */
++/* Определяет ICL по типу зарядника из APSD_RESULT_STATUS (0x1308 & 0x7F).
++   SDP=bit0 -> 0x0A (500 мА); CDP=bit2, DCP=bit3, QC2=bit5, QC3=bit6 -> 0x1E (1500 мА);
++   OCP=bit1, FLOAT=bit4, 0, несколько бит -> 0x0A. Верхний предел ChgIclMax. */
++static ULONG IclByType(ULONG Type, ULONG IclMax)
++{
++    ULONG Icl;
++    Type &= 0x7F;
++    if (Type == 0x01) Icl = 0x0A;                          /* SDP */
++    else if (Type == 0x04 || Type == 0x08 || Type == 0x20 || Type == 0x40) Icl = 0x1E; /* CDP/DCP/QC2/QC3 */
++    else Icl = 0x0A;                                       /* OCP/FLOAT/0/несколько */
++    if (Icl > IclMax) Icl = IclMax;
++    return Icl;
++}
++/* Записывает ICL в 0x1370 с проверкой чтением назад. Ошибка -> ChgCtlErr, стоп записей. */
++static BOOLEAN SetIcl(PEXT E, ULONG Icl)
++{
++    ULONG ApidUsb = E->ApidUsb, Rd, St;
++    if (ApidUsb == 0xFFFFFFFF) { E->ChgCtlErr = CHG_ERR_SPMI; E->ChgCtlState = 2; return FALSE; }
++    if (SpmiWriteSt(E, ApidUsb, REG_ICL_CFG, Icl, &St)) { E->ChgCtlErr = CHG_ERR_SPMI; E->ChgCtlState = 2; return FALSE; }
++    E->ChgCtlWrites++;
++    if (SpmiRead(E, ApidUsb, REG_ICL_CFG, &Rd) || Rd != Icl) {
++        /* несовпадение или ошибка чтения — откат на безопасные 0x0A и стоп */
++        SpmiWriteSt(E, ApidUsb, REG_ICL_CFG, 0x0A, NULL);
++        E->ChgCtlWrites++;
++        E->ChgCtlIcl = 0x0A;
++        E->ChgCtlErr = CHG_ERR_VERIFY;
++        E->ChgCtlState = 2;
++        return FALSE;
++    }
++    E->ChgCtlIcl = Icl;
++    E->ChgCtlErr = CHG_ERR_NONE;
++    return TRUE;
++}
++/* Pet watchdog (0x1643=1). Нужен: WD_CFG 0x1651=0x62 включает BARK_WDOG_INT_EN (bit6)
++   и WDOG_TIMER_EN_ON_PLUGIN (bit1), а также bit5=1 (WDOG_TIMER_EN, загрузчик).
++   Linux кормит собаку в wdog_bark_irq_handler (smb5-lib.c:10339). */
++static VOID WdogPet(PEXT E)
++{
++    if (E->ApidMisc != 0xFFFFFFFF) SpmiWrite(E, E->ApidMisc, REG_WD_PET, 1);
++}
++/* Температурный ограничитель: T из fuel gauge (TempReg 0x06, дека-Кельвины).
++   T>=43C -> ICL 0x0A; T>=47C или T<2C -> стоп заряда (0x1042 bit0=0).
++   Возврат с гистерезисом 3C. Пороги строже DT (DT: too-hot=58C, too-cold=-10C). */
++static ULONG TempCheck(PEXT E, ULONG *LimitIcl)
++{
++    ULONG T = 0, n = 0, i, TC10;
++    for (i = 0; i < 2; i++) if (E->Cell[i].Ok) { T += E->Cell[i].Temp; n++; }
++    if (!n) return 0;
++    T /= n;
++    TC10 = (T > 2731) ? (T - 2731) : 0;   /* дека-Кельвины -> дека-Цельсии */
++    *LimitIcl = 0x1E; /* без ограничения */
++    if (E->TempState == 0) {
++        if (TC10 >= TEMP_STOP_TH) { E->TempState = 2; return 2; }
++        if (TC10 >= TEMP_ICL_TH) { E->TempState = 1; *LimitIcl = 0x0A; return 1; }
++    } else if (E->TempState == 1) {
++        if (TC10 >= TEMP_STOP_TH) { E->TempState = 2; return 2; }
++        if (TC10 < TEMP_ICL_TH - TEMP_HYST) E->TempState = 0;
++        else { *LimitIcl = 0x0A; return 1; }
++    } else { /* TEMP_STOP */
++        if (TC10 < TEMP_STOP_TH - TEMP_HYST && TC10 >= TEMP_COLD_TH + TEMP_HYST) {
++            E->TempState = (TC10 >= TEMP_ICL_TH) ? 1 : 0;
++            if (E->TempState == 1) { *LimitIcl = 0x0A; return 1; }
++        }
++        return 2;
++    }
++    return 0;
++}
++/* Включает/выключает зарядку (0x1042 bit0) */
++static VOID SetChgEnable(PEXT E, BOOLEAN On)
++{
++    ULONG ApidChg = E->ApidChg;
++    if (ApidChg != 0xFFFFFFFF) SpmiWrite(E, ApidChg, REG_CHG_EN, On ? 1 : 0);
++}
++/* Полный блок управления: вызывается из PollWork при ChgCtl=1.
++   Все SPMI-операции под замком E->Lock (вызывается из-под него или берёт его).
++   Никаких Zw* под замком. */
++static VOID ChgControl(PEXT E)
++{
++    ULONG ApidUsb = E->ApidUsb, V, Type = 0, Icl, IclMax, LimitIcl, TempSt;
++    BOOLEAN Plugin = FALSE;
++    if (E->ChgCtlErr != CHG_ERR_NONE) return;   /* до перезагрузки — не пишем */
++    /* 1. Читаем USBIN plugin и APSD */
++    if (ApidUsb == 0xFFFFFFFF) return;
++    if (!SpmiRead(E, ApidUsb, REG_USBIN_RT, &V)) Plugin = (V & 0x10) != 0;
++    if (!Plugin) {
++        /* кабель отключён: вернуть ICL на безопасные 0x0A */
++        if (E->LastPlugin) {
++            SetIcl(E, 0x0A);
++            SetChgEnable(E, FALSE);
++            E->NeedInit = TRUE;
++            E->LastPlugin = FALSE;
++            E->ChgCtlState = 0;
++        }
++        return;
++    }
++    /* 2. Подключение: ждём APSD done (0x1307 bit0) при новом кабеле */
++    if (E->NeedInit || !E->LastPlugin) {
++        if (SpmiRead(E, ApidUsb, REG_APSD_STATUS, &V) || !(V & 1)) return; /* APSD не готов */
++        E->NeedInit = FALSE;
++        E->LastPlugin = TRUE;
++    }
++    /* 3. Читаем тип зарядника */
++    if (SpmiRead(E, ApidUsb, REG_APSD_RESULT, &V)) return;
++    Type = V & 0x7F;
++    E->ChgCtlType = Type;
++    /* 4. Определяем ICL */
++    IclMax = (E->ChgIclMax > 0x1E) ? 0x1E : E->ChgIclMax;
++    if (E->ChgIclForce) {
++        Icl = E->ChgIclForce;
++        if (Type == 0x01 && Icl > 0x10) Icl = 0x10;  /* SDP: не больше 800 мА */
++        if (Icl > IclMax) Icl = IclMax;
++    } else {
++        Icl = IclByType(Type, IclMax);
++    }
++    /* 5. Температурный ограничитель */
++    if (E->ChgTempCtl) {
++        TempSt = TempCheck(E, &LimitIcl);
++        if (TempSt == 2) {
++            /* стоп заряда */
++            SetChgEnable(E, FALSE);
++            SetIcl(E, 0x0A);
++            E->ChgCtlState = 3;
++            return;
++        } else if (TempSt == 1) {
++            if (Icl > LimitIcl) Icl = LimitIcl;
++        }
++    }
++    /* 6. Пишем ICL если отличается от текущего */
++    if (Icl != E->ChgCtlIcl) {
++        if (!SetIcl(E, Icl)) return;
++    }
++    /* 7. Включаем зарядку */
++    SetChgEnable(E, TRUE);
++    E->ChgCtlState = 1;
++}
++
+ /* ---------------- периодический опрос ---------------- */
+ static VOID PollWork(PDEVICE_OBJECT Dev, PVOID Ctx)
+ {
+@@ -433,7 +627,13 @@
+     LONG Mw, Amw;
+     UNREFERENCED_PARAMETER(Dev);
+     Refresh(E, TRUE);
+-    ChgDumpPoll(E);   /* проба зарядника: чтение SID2 (ChgDump=1), записи в PMIC нет */
++    ChgDumpPoll(E);   /* проба зарядника: чтение SID2 (ChgDump=1) */
++    if (E->ChgCtl) {
++        ExAcquireFastMutex(&E->Lock);
++        ChgControl(E);      /* управление ICL/watchdog/температурой — SPMI под замком */
++        WdogPet(E);         /* pet watchdog всегда при ChgCtl=1 */
++        ExReleaseFastMutex(&E->Lock);
++    }
+     Totals(E, &D, &F, &R, &Mv, &Mw, &Amw, &T, &Cy);
+     S = PowerState(E, Mw, R, F);
+     if (E->GoodPolls < 3 && ++E->GoodPolls == 3) GuardSet(0);
+@@ -441,6 +641,27 @@
+         E->LastState = S; E->LastCap = F ? R * 100 / F : 0;
+         BatteryClassStatusNotify(E->Class);
+     }
++    /* журнал в реестр (раз за проход, вне замка) */
++    if (E->ChgCtl) {
++        static const WCHAR *Names[] = { L"ChgCtlIcl", L"ChgCtlType", L"ChgCtlState", L"ChgCtlWrites", L"ChgCtlErr" };
++        ULONG Vals[5];
++        OBJECT_ATTRIBUTES Oa;
++        HANDLE H;
++        UNICODE_STRING U;
++        ULONG i;
++        Vals[0] = E->ChgCtlIcl; Vals[1] = E->ChgCtlType; Vals[2] = E->ChgCtlState;
++        Vals[3] = E->ChgCtlWrites; Vals[4] = E->ChgCtlErr;
++        if (gReg.Buffer) {
++            InitializeObjectAttributes(&Oa, &gReg, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
++            if (NT_SUCCESS(ZwOpenKey(&H, KEY_SET_VALUE, &Oa))) {
++                for (i = 0; i < 5; i++) {
++                    RtlInitUnicodeString(&U, Names[i]);
++                    ZwSetValueKey(H, &U, 0, REG_DWORD, &Vals[i], sizeof(Vals[i]));
++                }
++                ZwClose(H);
++            }
++        }
++    }
+     InterlockedExchange(&E->WorkBusy, 0);
+ }
+ static VOID PollDpc(PKDPC Dpc, PVOID Ctx, PVOID A1, PVOID A2)
+@@ -469,11 +690,13 @@
+         BbRel(B->Sda); BbRel(B->Scl);
+     }
+     P.QuadPart = SPMI_CORE; E->SpCore = (PUCHAR)MmMapIoSpaceEx(P, SPMI_CORE_SZ, PAGE_READWRITE | PAGE_NOCACHE);
++    P.QuadPart = SPMI_CHNLS; E->SpChnls = (PUCHAR)MmMapIoSpaceEx(P, SPMI_CHNLS_SZ, PAGE_READWRITE | PAGE_NOCACHE);
+     P.QuadPart = SPMI_OBS;  E->SpObs  = (PUCHAR)MmMapIoSpaceEx(P, SPMI_OBS_SZ, PAGE_READWRITE | PAGE_NOCACHE);
+-    E->ApidChg = E->ApidUsb = 0xFFFFFFFF;
++    E->ApidChg = E->ApidUsb = E->ApidMisc = 0xFFFFFFFF;
+     if (E->SpCore && E->SpObs) {
+         E->ApidChg = FindApid(E, 0x210);
+         E->ApidUsb = FindApid(E, 0x213);
++        E->ApidMisc = FindApid(E, 0x216);
+     }
+     return STATUS_SUCCESS;
+ }
+@@ -483,6 +706,7 @@
+     for (i = 0; i < 2; i++) if (E->Map[2 * i] && E->Map[2 * i + 1]) { E->Bus[i].Sda[0] = E->Bus[i].SvSda; E->Bus[i].Scl[0] = E->Bus[i].SvScl; }
+     for (i = 0; i < 4; i++) if (E->Map[i]) { MmUnmapIoSpace(E->Map[i], 0x1000); E->Map[i] = NULL; }
+     if (E->SpCore) { MmUnmapIoSpace(E->SpCore, SPMI_CORE_SZ); E->SpCore = NULL; }
++    if (E->SpChnls) { MmUnmapIoSpace(E->SpChnls, SPMI_CHNLS_SZ); E->SpChnls = NULL; }
+     if (E->SpObs)  { MmUnmapIoSpace(E->SpObs, SPMI_OBS_SZ); E->SpObs = NULL; }
+ }
+ static NTSTATUS Start(PEXT E)
+@@ -495,6 +719,20 @@
+     E->ChgDump = RegGet(L"ChgDump", 0);   /* 0 = как раньше, проба выключена */
+     E->ChgDumpN = 0;
+     E->ChgDumpLast.QuadPart = 0;
++    /* chg-ctl: ключи управления зарядкой */
++    E->ChgCtl = RegGet(L"ChgCtl", 0);
++    E->ChgIclMax = RegGet(L"ChgIclMax", 0x1E);
++    if (E->ChgIclMax > 0x1E) E->ChgIclMax = 0x1E;
++    E->ChgIclForce = RegGet(L"ChgIclForce", 0);
++    E->ChgTempCtl = RegGet(L"ChgTempCtl", 0);
++    E->ChgCtlErr = 0;
++    E->ChgCtlIcl = 0;
++    E->ChgCtlType = 0;
++    E->ChgCtlState = 0;
++    E->ChgCtlWrites = 0;
++    E->TempState = 0;
++    E->LastPlugin = FALSE;
++    E->NeedInit = TRUE;
+     St = HwInit(E);
+     if (!NT_SUCCESS(St)) { HwFree(E); GuardSet(0); return St; }
+     Refresh(E, TRUE);

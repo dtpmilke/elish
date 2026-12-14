@@ -1,0 +1,6 @@
+9	PASS captured grant lifetime, two retained notices, full queue, release and blocked retirement on both slots
+10	PASS deferred completion on both slots, 64-bit token, wrong cookie/slot/DRV/client/IRQL, busy, partial, duplicate
+11	PASS DDR messages and addresses, 7 partial masks per slot, read failure after partial, unknown status, late full ACK
+12	PASS 10 post-ACK read failures on both slots, no duplicate trigger, cleanup write or IRQ clear
+13	PASS both ACTIVE slots, concurrent pin/retire, 32 bad grants incl display, wrong DRV, offset, stale token, no foreign accesses
+19	PASS WDK ARM64 /analyze SHA256=A2BAED6D63AD87AADF7A1E5138CE340370C701520AB94AB79ACDE4F9C0E0A08F

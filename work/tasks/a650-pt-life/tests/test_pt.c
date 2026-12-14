@@ -1,0 +1,362 @@
+/* Reuse the fake PnP stack and real board/power code from the vote test. */
+#define main VoteSuite
+#include "test_mmu1.c"
+#undef main
+#undef ElishValidateGmuRequest
+#include "../src/elish_gmu_pt.h"
+static MDL mdls[6];
+static ULONG storage[6][0x13000/4];
+static int live,attached[6],pending[6],detachCalls,tableOpen,lockedPt;
+static int remaining,released;
+static int busError,losePower,flushCalls,leaseLost;
+static BOOLEAN PtHeld(PVOID ctx,PVOID vote)
+{ return ctx==&route && vote==fakeMmu+1 && !leaseLost; }
+static NTSTATUS PtSample(PVOID ctx,PVOID vote,ElishPowerSignal sig,ULONG *out)
+{
+    if (ctx!=&mode || vote!=fakeMmu+1 || !opens || leaseLost) ++bad;
+    if (sig==ElishGahb && busError==1) ++bad;
+    *out=sig==ElishCxgd ? (busError==1 ? 0u : 0x80000000u) : (busError==2 ? 0u : 1u);
+    return STATUS_SUCCESS;
+}
+static int failAlloc=-1,failBind=-1,failDetach,failResolve,missAck,failClose,invalidLayout;
+static BOOLEAN inReset=TRUE;
+static PMDL GetPages(SIZE_T n)
+{
+    if (invalidLayout) ++bad;
+    if (live==failAlloc) return NULL;
+    if (live>=6 || n>sizeof(storage[0])) {++bad;return NULL;}
+    mdls[live].ByteCount=(ULONG)n;
+    return &mdls[live++];
+}
+static void FreePages(PMDL mdl)
+{
+    if (!live || mdl!=&mdls[live-1] || attached[live-1] || pending[live-1]) ++bad;
+    else --live;
+}
+#undef ExFreePool
+#define MmAllocatePagesForMdlEx(l,h,s,n,c,f) ((void)(l),(void)(h),(void)(s),GetPages(n))
+#define MmMapLockedPagesSpecifyCache(m,a,b,c,d,e) storage[(m)-mdls]
+#define MmUnmapLockedPages(p,m) ((void)(p),(void)(m))
+#define MmFreePagesFromMdl(m) FreePages(m)
+#define ExFreePool(m) ((void)(m))
+#include "../src/elish_gmu_pt.c"
+static NTSTATUS AttachPage(PVOID object,PMDL mdl)
+{
+    if (!inReset || !live || !tableOpen || object!=&attached[live-1] || mdl!=&mdls[live-1]) ++bad;
+    attached[live-1]=pending[live-1]=1;
+    return live-1==failBind ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+static NTSTATUS DetachPage(PVOID object)
+{
+    if (!live || !attached[live-1] || object!=&attached[live-1]) ++bad;
+    ++detachCalls;
+    if (losePower) busError=1;
+    attached[live-1]=0;
+    pending[live-1]=1;
+    return failDetach ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+static NTSTATUS FlushPt(PVOID table)
+{
+    ++flushCalls;
+    if (table!=&tableOpen || !tableOpen || !opens || !inReset) ++bad;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ConfirmPt(PVOID ctx,PVOID v,PVOID table,BOOLEAN *ok)
+{
+    if (ctx!=&route || v!=fakeMmu+1 || table!=&tableOpen) ++bad;
+    if (!missAck) { memset(pending,0,sizeof(pending)); *ok=TRUE; }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ResolvePt(PVOID ctx,PVOID object,PMDL mdl,BOOLEAN *bound)
+{
+    if (ctx!=&route || object!=&attached[live-1] || mdl!=&mdls[live-1]) ++bad;
+    if (failResolve) return STATUS_DEVICE_BUSY;
+    *bound=(BOOLEAN)attached[live-1];
+    return STATUS_SUCCESS;
+}
+static NTSTATUS PinPt(PVOID ctx,PDEVICE_OBJECT pdo,ULONG sid,ULONG bank)
+{
+    if (ctx!=&route || pdo!=fakeMmu+1 || sid!=5 || bank!=3 || lockedPt || opens) ++bad;
+    lockedPt=1;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS UnpinPt(PVOID ctx)
+{
+    if (ctx!=&route || !lockedPt || tableOpen || live || opens) ++bad;
+    lockedPt=0;
+    return STATUS_SUCCESS;
+}
+static BOOLEAN ResetPt(PVOID ctx) { return ctx==&route && inReset; }
+static int bankObjects[4],queryFault,bankQueries;
+static NTSTATUS QueryBanks(PVOID v,ULONG client,ElishMmuBanks *list)
+{
+    if (v!=fakeMmu+1 || client!=3 || !lockedPt || !opens || !inReset || tableOpen || list->count) ++bad;
+    ++bankQueries;
+    list->count=4;
+    for (ULONG i=0;i<4;i++) {
+        ULONG bank=(i+2)%4;
+        list->rows[i].bank=(UCHAR)bank;
+        list->rows[i].selector=bank==1 ? 16 : 4;
+        list->rows[i].context=&bankObjects[bank];
+    }
+    switch (queryFault) {
+    case 1: return STATUS_UNSUCCESSFUL;
+    case 2: list->count=3; break;
+    case 3: list->count=~0ull; break;
+    case 4: list->rows[1].bank=2; break;
+    case 5: list->rows[1].context=NULL; break;
+    case 6: list->rows[1].context=&bankObjects[0]; break;
+    case 7: list->rows[1].selector=0x104; break;
+    case 8: list->rows[2].bank=255; break;
+    case 9: leaseLost=1; break;
+    case 10: list->rows[3].selector=4; break;
+    }
+    return STATUS_SUCCESS;
+}
+static NTSTATUS OpenPt(PVOID ctx,PVOID v,PVOID bank,ElishPtTable *t)
+{
+    if (queryFault || bank!=&bankObjects[3]) ++bad;
+    if (ctx!=&route || v!=fakeMmu+1 || !inReset || !opens || !lockedPt || tableOpen) ++bad;
+    tableOpen=1;
+    remaining=6;
+    released=0;
+    t->lease=&lockedPt;
+    if (invalidLayout==4) return STATUS_INSUFFICIENT_RESOURCES;
+    t->table=&tableOpen;
+    t->sid=5;
+    t->bank=invalidLayout==1 ? 2 : 3;
+    for (ULONG i=0;i<3;i++)
+        t->ranges[i]=(ElishPtRange){&attached[i],ElishGmuCache[i].va,ElishGmuCache[i].bytes,TRUE};
+    t->ranges[3]=(ElishPtRange){&attached[3],0x60000000,0x1000,TRUE};
+    t->ranges[4]=(ElishPtRange){&attached[4],0x60001000,0x4000,TRUE};
+    t->ranges[5]=(ElishPtRange){&attached[5],0x60005000,0x4000,TRUE};
+    if (invalidLayout==2) t->ranges[5].va=t->ranges[4].va;
+    if (invalidLayout==3) t->ranges[4].va+=1ull<<32;
+    if (invalidLayout==5) t->ranges[2].object=t->ranges[1].object;
+    if (invalidLayout>=6 && invalidLayout<=11) t->ranges[invalidLayout-6].coherent=FALSE;
+    t->base=invalidLayout==12 ? 0x1000 : 0;
+    t->bytes=invalidLayout==13 ? 0x7ffff000ull : invalidLayout==14 ? 0x180000000ull : 0x80000000ull;
+    t->createFlags=invalidLayout==15 ? 8 : 0;
+    t->selector=invalidLayout==16 ? 3 : 4;
+    t->attachFlags=invalidLayout==17 ? 1 : 0;
+    t->bankContext=invalidLayout==18 ? NULL : invalidLayout==20 ? &bankObjects[2] : bank;
+    t->attachment=invalidLayout==19 ? NULL : &remaining;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS ClosePt(PVOID ctx,PVOID lease)
+{
+    if (ctx!=&route || lease!=&lockedPt || !tableOpen || !opens || live>1) ++bad;
+    while (remaining) {
+        if (failClose && remaining==3) return STATUS_DEVICE_BUSY;
+        int bit=1<<(--remaining);
+        if (released & bit) ++bad;
+        released|=bit;
+    }
+    tableOpen=0;
+    return STATUS_SUCCESS;
+}
+static int lifeFault,linked,dropCount,resolveCount,holdUnknown;
+static BOOLEAN Exclusive(PVOID ctx,PVOID v,PVOID bank)
+{
+    if (ctx!=&route || v!=fakeMmu+1 || bank!=&bankObjects[3] || !lockedPt) ++bad;
+    return lifeFault!=1;
+}
+static PVOID CreateTable(ULONGLONG base,ULONGLONG bytes,ULONG flags)
+{
+    if (base || bytes!=0x80000000ull || flags || tableOpen || linked || remaining || !opens) ++bad;
+    if (lifeFault==2) return NULL;
+    tableOpen=1;
+    return &tableOpen;
+}
+static PVOID LinkBank(PVOID t,PVOID bank,ULONG flags)
+{
+    if (t!=&tableOpen || !tableOpen || linked || bank!=&bankObjects[3] || flags) ++bad;
+    if (lifeFault==3) return NULL;
+    linked=1;
+    return &linked;
+}
+static BOOLEAN CheckLink(PVOID ctx,PVOID t,PVOID bank,PVOID link)
+{
+    if (ctx!=&route || t!=&tableOpen || bank!=&bankObjects[3] || link!=&linked || !linked) ++bad;
+    return lifeFault!=4;
+}
+static NTSTATUS ReserveSlot(PVOID ctx,PVOID t,ULONG i,ElishPtRange *r)
+{
+    if (ctx!=&route || t!=&tableOpen || !linked || (int)i!=remaining || !r->bytes || r->object) ++bad;
+    if (i>=4) r->va=i==4 ? 0x60001000 : 0x60005000;
+    r->object=&attached[i];
+    r->coherent=TRUE;
+    ++remaining;
+    return lifeFault==5+(int)i ? STATUS_INSUFFICIENT_RESOURCES : STATUS_SUCCESS;
+}
+static NTSTATUS DropSlot(PVOID ctx,PVOID t,ULONG i,PVOID obj)
+{
+    if (ctx!=&route || t!=&tableOpen || !linked || (int)i!=remaining-1 ||
+        obj!=&attached[i] || attached[i] || pending[i]) ++bad;
+    if (lifeFault==11+(int)i) return STATUS_DEVICE_BUSY;
+    --remaining;
+    return STATUS_SUCCESS;
+}
+static NTSTATUS UnlinkBank(PVOID link)
+{
+    if (link!=&linked || !linked || remaining || !tableOpen) ++bad;
+    ++dropCount;
+    if (lifeFault==17) return STATUS_DEVICE_BUSY;
+    linked=0;
+    if (lifeFault==21) leaseLost=1;
+    return lifeFault==18 ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+static NTSTATUS DestroyTable(PVOID t)
+{
+    if (t!=&tableOpen || !tableOpen || linked || remaining || leaseLost) ++bad;
+    ++dropCount;
+    if (lifeFault==19) return STATUS_DEVICE_BUSY;
+    tableOpen=0;
+    return lifeFault==20 ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+static NTSTATUS Retained(PVOID ctx,PVOID handle,BOOLEAN link,BOOLEAN *owned)
+{
+    if (ctx!=&route || handle!=(link ? &linked : &tableOpen)) ++bad;
+    ++resolveCount;
+    if (holdUnknown) return STATUS_DEVICE_BUSY;
+    *owned=(BOOLEAN)(link ? linked : tableOpen);
+    return STATUS_SUCCESS;
+}
+static int LifeTests(ElishA650GmuDomainOps *ops)
+{
+    ElishA650GmuDomainMemory mem={0};
+    for (lifeFault=1;lifeFault<=10;++lifeFault) {
+        VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS);
+        VCHECK(!bad && !mem.count && !live && !remaining && !linked && !tableOpen);
+    }
+    for (int f=11;f<=21;++f) {
+        lifeFault=0;
+        VCHECK(!ElishPrepareGmuDomain(ops,0,0,&mem) && live==6 && linked && remaining==6);
+        lifeFault=f;
+        dropCount=resolveCount=0;
+        VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && mem.count==1 && live==1 && !bad);
+        if (f>=17 && f<=20) {
+            int n=dropCount;
+            holdUnknown=1;
+            VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && dropCount==n && resolveCount==1);
+            holdUnknown=0;
+        }
+        leaseLost=lifeFault=0;
+        VCHECK(!ElishReleaseGmuDomain(&mem) && !live && !remaining && !linked && !tableOpen && !bad);
+        VCHECK(dropCount==((f==17 || f==19) ? 3 : 2));
+    }
+    puts("PASS v1 create/attach, 10 open failures, 6 reverse slot retries, retained/consumed detach and destroy, lost power after detach");
+    return 0;
+}
+int main(int argc,char **argv)
+{
+    (void)argv;
+    static ElishPtBoard board;
+    static ElishRuntimeProfile profile;
+    static ElishPlatformGrant grant;
+    static ElishDdrOwner ledger;
+    ElishConfigService svc={&route,SubmitVote,ReadVote};
+    ElishMmu1Binding binding={fakeMmu+1,fakeMmu+1,Vote,TRUE,{
+        0x93,0x24,0xe5,0x0e,0x1a,0x59,0x80,0xb2,0x71,0x34,0xda,0x1c,0x60,0xdc,0x4d,0x4b,
+        0xd2,0xad,0xd3,0x4f,0xca,0x1f,0x8f,0x2a,0x50,0x73,0xa8,0x62,0xfd,0x86,0x74,0xad}};
+    mockPt=(ElishPtV1){AttachPage,DetachPage,FlushPt,QueryBanks,CreateTable,DestroyTable,LinkBank,UnlinkBank};
+    ElishPtOwner owner={&route,mockPt,PinPt,UnpinPt,OpenPt,ClosePt,ResolvePt,ConfirmPt,PtHeld,{0}};
+    if (argc>1) {
+        owner.open=NULL;
+        owner.close=NULL;
+        owner.life=(ElishPtLife){Exclusive,CheckLink,ReserveSlot,DropSlot,Retained};
+    }
+    route=2;
+    profile.pdo=fakeMmu;profile.mmu1_pdo=fakeMmu+1;
+    profile.icb_snapshot=(const uint8_t *)&route;profile.icb_snapshot_size=sizeof(route);
+    grant.profile=&profile; grant.sid=5; grant.bank=3;
+    grant.reset_owner=&route; grant.reset_held=ResetPt;
+    grant.power=(ElishPowerProvider){&mode,RailOn,RailOff,PtSample};
+    grant.lock=ledger.lock=(ElishDdrLock){&route,EnterVote,LeaveVote};
+    ledger.enabled=1;ledger.service.context=&route;
+    ledger.service.submit=DdrSubmit;ledger.service.read_ack=DdrAck;
+    VCHECK(!ElishInitPtBoardLocked(&board,&grant,&binding,&owner,&ledger,NULL,NULL,&svc));
+    ElishBoardSource *source=&board.board.source;
+    source->refs=1; ledger.gpu_owner=&board;
+    ElishPowerProvider p=source->grant.power;
+    ElishGmuProvider *gp=&source->mmu;
+    ElishA650GmuDomainOps *ops=&gp->ops;
+    ElishA650GmuDomainMemory mem={0};
+    PVOID cx=NULL,v=NULL,gx=NULL;
+    VCHECK(!gp->pin(ops->context,fakeMmu+1,5,3));
+    VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && !mem.count);
+    VCHECK(!p.acquire(p.context,ElishCxF0,&cx) && !p.acquire(p.context,ElishMmu1Active,&v));
+    VCHECK(!p.acquire(p.context,ElishGxReference,&gx));
+    inReset=FALSE;
+    VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && !mem.count);
+    inReset=TRUE;
+    VCHECK(!bankQueries);
+    if (argc>1) {
+        VCHECK(!LifeTests(ops));
+        goto finish;
+    }
+    for (queryFault=1;queryFault<=10;queryFault++) {
+        VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && !mem.count &&
+            bankQueries==queryFault && !live && !tableOpen && !bad && !detachCalls);
+        leaseLost=0;
+    }
+    queryFault=0;
+    for (invalidLayout=1;invalidLayout<=20;invalidLayout++)
+        VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && !live && !tableOpen && !bad && !detachCalls);
+    VCHECK(bankQueries==30);
+    puts("PASS: client 3, shuffled CB3, ten query failures before open, wrong attached CB2 rejected and closed");
+    puts("PASS: reject noncoherent range in each of six positions before binding");
+    puts("PASS: reject wrong base, short/wide extent, create flags, selector, attach flags and absent context/attachment before allocation");
+    invalidLayout=0;
+    for (failAlloc=0;failAlloc<6;failAlloc++)
+        VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && !live && !tableOpen && !bad);
+    failAlloc=-1;
+    for (failBind=0;failBind<6;failBind++)
+        VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && !live && !tableOpen && !bad);
+    failBind=-1;
+    puts("PASS: powered MMU1, reset gate, five bad/partial tables, six allocation and six partial bind rollbacks");
+    missAck=1;
+    VCHECK(ElishPrepareGmuDomain(ops,0,0,&mem)!=STATUS_SUCCESS && live==6 && mem.count==6 && !mem.boot.hfi);
+    int calls=detachCalls;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && detachCalls==calls && live==6);
+    missAck=0;
+    VCHECK(!ElishReleaseGmuDomain(&mem) && !live && !tableOpen && !bad);
+    VCHECK(!ElishPrepareGmuDomain(ops,0,0,&mem) && mem.count==6 && mem.boot.hfi==storage[5]);
+    VCHECK(mem.boot.hfi_iova==0x60005000 && mem.boot.log_iova==0x60001000);
+    BOOLEAN done=TRUE;
+    VCHECK(gp->sync_active(ops->context,cx,&done)!=STATUS_SUCCESS && !done);
+    VCHECK(gp->unmap_active(ops->context,v,mem.owner[0],&done)!=STATUS_SUCCESS && !done);
+    int before=flushCalls;
+    calls=detachCalls;
+    leaseLost=1;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && live==6 && detachCalls==calls);
+    leaseLost=0;
+    busError=2;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && live==6 && detachCalls==calls);
+    busError=0;
+    losePower=1;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && live==6 && detachCalls==calls+1 && flushCalls==before);
+    losePower=busError=0;
+    VCHECK(!ElishReleaseGmuDomain(&mem) && !bad && !live && detachCalls==calls+6 && flushCalls==before+6);
+    puts("PASS: lease loss and GAHB off block detach, CX loss after unbind retains pages and retries flush only");
+    VCHECK(!ElishPrepareGmuDomain(ops,0,0,&mem) && mem.count==6);
+    failDetach=1;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && live==6);
+    calls=detachCalls;
+    failDetach=0;failResolve=1;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && detachCalls==calls && live==6);
+    failResolve=0;failClose=1;
+    VCHECK(ElishReleaseGmuDomain(&mem)!=STATUS_SUCCESS && detachCalls==calls+5 && live==1 && tableOpen);
+    VCHECK(remaining==3 && released==0x38 && board.pt.table.lease==&lockedPt);
+    failClose=0;
+    VCHECK(!ElishReleaseGmuDomain(&mem) && !live && !tableOpen && !bad && detachCalls==calls+5);
+    VCHECK(!remaining && released==0x3f && !board.pt.table.lease);
+    puts("PASS: partial close retains final MDL and resumes at the first remaining range");
+finish:
+    VCHECK(!p.release(p.context,ElishGxReference,gx) && !p.release(p.context,ElishMmu1Active,v));
+    VCHECK(!p.release(p.context,ElishCxF0,cx) && !gp->unpin(ops->context));
+    ledger.gpu_owner=NULL;source->refs=0;
+    VCHECK(!ElishRetirePtBoardLocked(&board) && !bad && !opens && !lockedPt && !received);
+    if (argc==1) puts("PASS: six MDLs, assigned log/HFI, missing flush ACK, ambiguous detach, close retry, no double unbind, clean drain");
+    return 0;
+}

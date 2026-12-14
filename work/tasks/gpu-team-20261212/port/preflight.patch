@@ -1,0 +1,50 @@
+--- a/a650_engine.c
++++ b/a650_engine.c
+@@ -46,6 +46,20 @@
+            port->read_reg && port->write_reg && port->clear_fence && port->read_fence && port->publish_ring;
+ }
+ 
++A650EngineStartResult a650_engine_validate_port(const A650HardwarePort *port,
++                                                A650GmuFirmwarePlan *firmware)
++{
++    if (!firmware)
++        return A650_START_INVALID_PORT;
++    if (!port || !valid_port(port)) {
++        memset(firmware, 0, sizeof(*firmware));
++        return A650_START_INVALID_PORT;
++    }
++    if (a650_gmu_fw_plan(port->gmu_image, port->gmu_image_bytes, firmware))
++        return A650_START_GMU_FIRMWARE;
++    return A650_START_OK;
++}
++
+ static int wait_gmu_status(const A650HardwarePort *port, A650GmuRegister reg,
+                            uint32_t mask, uint32_t expected)
+ {
+@@ -250,11 +264,12 @@
+ A650EngineStartResult a650_engine_open(A650Engine *engine, const A650HardwarePort *port, A650RenderBackend *backend)
+ {
+     const A6xxProfile *profile = a6xx_profile_for_gpu(A6XX_GPU_A650);
+-    if (engine->stage != A650_ENGINE_OFF || !profile || !valid_port(port))
++    if (!engine || !backend || engine->stage != A650_ENGINE_OFF || !profile)
+         return A650_START_INVALID_PORT;
+     A650GmuFirmwarePlan firmware;
+-    if (a650_gmu_fw_plan(port->gmu_image, port->gmu_image_bytes, &firmware))
+-        return A650_START_GMU_FIRMWARE;
++    A650EngineStartResult validation = a650_engine_validate_port(port, &firmware);
++    if (validation != A650_START_OK)
++        return validation;
+ 
+     static const A650EngineStartResult failures[] = {
+         A650_START_INVALID_PORT, A650_START_POWER, A650_START_SMMU,
+--- a/a650_engine.h
++++ b/a650_engine.h
+@@ -111,4 +111,8 @@
+     volatile long faulted;
+ } A650Engine;
+ 
++/* Checks the port without invoking callbacks. On success the plan borrows gmu_image;
++   on failure a supplied output is cleared. No device resources are acquired. */
++A650EngineStartResult a650_engine_validate_port(const A650HardwarePort *port,
++                                                A650GmuFirmwarePlan *firmware);
+ A650EngineStartResult a650_engine_open(A650Engine *engine, const A650HardwarePort *port, A650RenderBackend *backend);

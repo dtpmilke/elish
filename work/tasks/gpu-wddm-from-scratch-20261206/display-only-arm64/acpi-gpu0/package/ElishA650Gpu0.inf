@@ -1,0 +1,47 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+CatalogFile=ElishA650Gpu0.cat
+DriverVer=12/07/2026,0.5.0.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDesc%=Install,ACPI\VEN_QCOM&DEV_253A&SUBSYS_MTP08250&REV_0D1E
+
+[Install]
+CopyFiles=DriverCopy
+
+[Install.Services]
+AddService=ElishA650Gpu0,0x00000002,Service
+
+[Service]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ElishA650Gpu0.sys
+
+[DriverCopy]
+ElishA650Gpu0.sys
+
+[SourceDisksNames]
+1=%DiskName%,,
+
+[SourceDisksFiles]
+ElishA650Gpu0.sys=1
+
+[DestinationDirs]
+DriverCopy=13
+
+[Strings]
+ProviderName="Elish GPU Project"
+DeviceDesc="Elish A650 ACPI GPU0 Display-Only"
+ServiceDesc="Elish A650 ACPI GPU0 Display-Only"
+DiskName="Elish A650 ACPI GPU0 Driver Package"
+
+

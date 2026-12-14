@@ -1,0 +1,156 @@
+--- elishbat.c.pre-pwr	2026-11-04 09:50:40.016306300 +0400
++++ /mnt/c/elish-pc/work/dev/chg-probe2/src/elishbat.c	2026-11-05 19:32:36.402752000 +0400
+@@ -13,6 +13,8 @@
+ 
+ #define TAG_POOL      'tbse'
+ #define POLL_SEC      15
++#define CHG_DUMP_MAX  12          /* проба зарядника: не более 12 проходов после старта */
++#define CHG_DUMP_GAP  5           /* проба: не чаще одного прохода в 5 с */
+ #define NOMINAL_MV    3870
+ #define TLMM_N        0x0F900000ull
+ #define TLMM_S        0x0F500000ull
+@@ -50,6 +52,9 @@
+     volatile LONG  WorkBusy;
+     ULONG          GoodPolls;
+     BOOLEAN        Started;
++    ULONG          ChgDump;     /* 1 = проба зарядника: чтение SID2 в таймере опроса */
++    ULONG          ChgDumpN;    /* сделано проходов пробы */
++    LARGE_INTEGER  ChgDumpLast; /* interrupt time прохода — пауза CHG_DUMP_GAP с */
+ } EXT, *PEXT;
+ 
+ DRIVER_INITIALIZE DriverEntry;
+@@ -82,6 +87,33 @@
+     ZwClose(H);
+ }
+ 
++/* Значения диагностики (ChgDump/ChgDumpN/ChgDumpT/ChgR_*) — в тот же ключ, что Guard. */
++static ULONG RegGet(PCWSTR Name, ULONG Def)
++{
++    RTL_QUERY_REGISTRY_TABLE Q[2];
++    ULONG V = 0;
++    RtlZeroMemory(Q, sizeof(Q));
++    Q[0].Flags = RTL_QUERY_REGISTRY_DIRECT | RTL_QUERY_REGISTRY_TYPECHECK;
++    Q[0].Name = (PWSTR)Name; Q[0].EntryContext = &V;
++    Q[0].DefaultType = (REG_DWORD << RTL_QUERY_REGISTRY_TYPECHECK_SHIFT) | REG_DWORD;
++    Q[0].DefaultData = &Def; Q[0].DefaultLength = sizeof(ULONG);
++    if (!gReg.Buffer || !NT_SUCCESS(RtlQueryRegistryValues(RTL_REGISTRY_ABSOLUTE, gReg.Buffer, Q, NULL, NULL))) return Def;
++    return V;
++}
++static VOID RegSetVal(PCWSTR Name, ULONG Type, PVOID Data, ULONG Size)
++{
++    OBJECT_ATTRIBUTES Oa;
++    HANDLE H;
++    UNICODE_STRING N;
++    if (!gReg.Buffer) return;
++    RtlInitUnicodeString(&N, Name);
++    InitializeObjectAttributes(&Oa, &gReg, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, NULL, NULL);
++    if (!NT_SUCCESS(ZwOpenKey(&H, KEY_SET_VALUE, &Oa))) return;
++    ZwSetValueKey(H, &N, 0, Type, Data, Size);
++    ZwFlushKey(H);
++    ZwClose(H);
++}
++
+ static DRIVER_ADD_DEVICE AddDevice;
+ static DRIVER_UNLOAD Unload;
+ static DRIVER_DISPATCH DispPnp, DispPower, DispIoctl, DispCreateClose, DispPass;
+@@ -151,17 +183,23 @@
+ }
+ 
+ /* ---------------- SPMI (только чтение) ---------------- */
+-static int SpmiRead(PEXT E, ULONG Apid, ULONG Addr, ULONG *Out)
++/* Единственный opcode — EXT_READL 1 байт: (1<<27)|((addr&0xFF)<<4). Записи в регистры PMIC нет. */
++static int SpmiReadSt(PEXT E, ULONG Apid, ULONG Addr, ULONG *Out, ULONG *StOut)
+ {
+     ULONG Off = 0x80 * Apid, St = 0, i;
+     volatile ULONG *O = (volatile ULONG *)(E->SpObs + Off);
+     if (!E->SpObs || Apid == 0xFFFFFFFF || Off + 0x20 > SPMI_OBS_SZ) return -1;
+     O[0] = (1u << 27) | ((Addr & 0xFF) << 4);         /* EXT_READL, 1 байт */
+     for (i = 0; i < 1000; i++) { St = O[2]; if (St & 1) break; KeStallExecutionProcessor(1); }
++    if (StOut) *StOut = St;
+     if (!(St & 1) || (St & 0xE)) return -1;
+     *Out = O[6] & 0xFF;
+     return 0;
+ }
++static int SpmiRead(PEXT E, ULONG Apid, ULONG Addr, ULONG *Out)
++{
++    return SpmiReadSt(E, Apid, Addr, Out, NULL);
++}
+ static ULONG FindApid(PEXT E, ULONG Ppid)
+ {
+     ULONG A, Mp;
+@@ -318,6 +356,57 @@
+     return STATUS_NOT_SUPPORTED;
+ }
+ 
++/* ---------------- проба зарядника (ChgDump, только чтение SID2) ---------------- */
++/* Список адресов SMB5 (PM8150B, SID2): CHGR 0x10xx, DCDC 0x11xx, USBIN 0x13xx, TYPEC 0x15xx, MISC 0x16xx.
++   APID ищем по PPID = 0x200 | периферия (0x210/0x211/0x213/0x215/0x216) — как ApidChg/ApidUsb.
++   APID не найден → 0xFFFF (не читаем); ошибка статуса → 0xFFFF0000|St; иначе байт в DWORD. */
++static VOID ChgName(WCHAR *N, USHORT A)
++{
++    static const WCHAR Hx[] = L"0123456789ABCDEF";
++    N[0] = L'C'; N[1] = L'h'; N[2] = L'g'; N[3] = L'R'; N[4] = L'_';
++    N[5] = Hx[(A >> 12) & 15]; N[6] = Hx[(A >> 8) & 15]; N[7] = Hx[(A >> 4) & 15]; N[8] = Hx[A & 15];
++    N[9] = 0;
++}
++static VOID ChgDumpPass(PEXT E)
++{
++    static const USHORT Reg[] = {
++        0x1006, 0x1007, 0x100D, 0x1042, 0x1043, 0x1051, 0x1061, 0x1070, 0x1090,
++        0x1106, 0x1108, 0x110A, 0x110B,
++        0x1307, 0x1308, 0x1310, 0x1340, 0x1342, 0x1362, 0x1365, 0x1366, 0x1370, 0x1380,
++        0x1506, 0x150B, 0x1651, 0x1653
++    };
++    WCHAR N[12];
++    ULONG i, Apid, V, St;
++    if (!E->SpCore || !E->SpObs) return;
++    ExAcquireFastMutex(&E->Lock);
++    for (i = 0; i < sizeof(Reg) / sizeof(Reg[0]); i++) {
++        Apid = FindApid(E, 0x200 + (Reg[i] >> 8));
++        V = 0xFFFF;
++        if (Apid != 0xFFFFFFFF) {
++            St = 0;
++            if (!SpmiReadSt(E, Apid, Reg[i], &V, &St)) V &= 0xFF;
++            else V = 0xFFFF0000 | (St & 0xFFFF);
++        }
++        ChgName(N, Reg[i]);
++        RegSetVal(N, REG_DWORD, &V, sizeof(V));
++    }
++    ExReleaseFastMutex(&E->Lock);
++}
++static VOID ChgDumpPoll(PEXT E)
++{
++    LARGE_INTEGER Now, T;
++    if (!E->ChgDump || E->ChgDumpN >= CHG_DUMP_MAX) return;
++    Now.QuadPart = (LONGLONG)KeQueryInterruptTime();
++    if (E->ChgDumpLast.QuadPart && Now.QuadPart - E->ChgDumpLast.QuadPart < (LONGLONG)CHG_DUMP_GAP * 10000000LL) return;
++    ChgDumpPass(E);
++    E->ChgDumpLast = Now;
++    E->ChgDumpN++;
++    RegSetVal(L"ChgDumpN", REG_DWORD, &E->ChgDumpN, sizeof(E->ChgDumpN));
++    KeQuerySystemTime(&T);
++    RegSetVal(L"ChgDumpT", REG_QWORD, &T, sizeof(T));
++    if (E->ChgDumpN >= CHG_DUMP_MAX) { E->ChgDump = 0; RegSetVal(L"ChgDump", REG_DWORD, &E->ChgDump, sizeof(E->ChgDump)); }
++}
++
+ /* ---------------- периодический опрос ---------------- */
+ static VOID PollWork(PDEVICE_OBJECT Dev, PVOID Ctx)
+ {
+@@ -326,6 +415,7 @@
+     LONG Mw, Amw;
+     UNREFERENCED_PARAMETER(Dev);
+     Refresh(E, TRUE);
++    ChgDumpPoll(E);   /* проба зарядника: чтение SID2 (ChgDump=1), записи в PMIC нет */
+     Totals(E, &D, &F, &R, &Mv, &Mw, &Amw, &T, &Cy);
+     S = PowerState(E, Mw, R, F);
+     if (E->GoodPolls < 3 && ++E->GoodPolls == 3) GuardSet(0);
+@@ -384,6 +474,9 @@
+     NTSTATUS St;
+     if (GuardGet()) return STATUS_DEVICE_CONFIGURATION_ERROR;
+     GuardSet(1);
++    E->ChgDump = RegGet(L"ChgDump", 0);   /* 0 = как раньше, проба выключена */
++    E->ChgDumpN = 0;
++    E->ChgDumpLast.QuadPart = 0;
+     St = HwInit(E);
+     if (!NT_SUCCESS(St)) { HwFree(E); GuardSet(0); return St; }
+     Refresh(E, TRUE);

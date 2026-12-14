@@ -1,0 +1,797 @@
+diff --git "a/C:\\elish-pc\\work\\dev\\elishnt\\src\\elishnt.c" "b/C:\\elish-pc\\work\\dev\\elishnt-r7\\src\\elishnt.c"
+index 155a683..1c3765c 100644
+--- "a/C:\\elish-pc\\work\\dev\\elishnt\\src\\elishnt.c"
++++ "b/C:\\elish-pc\\work\\dev\\elishnt-r7\\src\\elishnt.c"
+@@ -1,6 +1,7 @@
+ /*
+- * elishnt — READ-ONLY observer of unexported ntoskrnl PPM/PDC/deep-sleep
+- * globals on Xiaomi Pad 5 Pro (elish), Windows ARM64 26100.4343 / 26100.4349.
++ * elishnt r7 — READ-ONLY observer of unexported ntoskrnl PPM/PDC/deep-sleep
++ * globals and of the loaded qcpep8250.sys PEP context on Xiaomi Pad 5 Pro
++ * (elish), Windows ARM64 26100.4343 / 26100.4349.
+  *
+  * WDM, root-enumerated ROOT\ELISHNT, demand-start.
+  *
+@@ -19,6 +20,22 @@
+  *       (*nt!PpmPlatformStates).StateCount    (DWORD, +0)
+  *       (*nt!PpmPlatformStates).State[i].RefCount
+  *                                             (volatile LONG, +0x80+ i*0x200+0x180)
++ *     and, at most once per 5 s (once per 30 s sleep tick while the display
++ *     is off), one separate read-only "Q=" line with qcpep8250.sys state:
++ *       ctx = qcpep_base + 0x1C7780
++ *       [ctx+0x630]                            coordinated-state count (3)
++ *       [ctx+0x628] -> st[i] -> [st+0x10]/[st+0x14] (mode table index)
++ *       [ctx+0x618] -> mode entry [mi]; [entry+0x28]+si*0xA8 ->
++ *                                             [mode+0x40]/[+0x48]/[+0x50]
++ *                                             enter/exit/complete callbacks
++ *       [ctx+0x98] sleep-AMC set count; [ctx+0xA0]+i*0x158+0x38
++ *                                             -> 0x28-byte AMC descriptor
++ *                                             (type + first 16 bytes)
++ *       [ctx+0x8F0]+cpu*0x38 -> per-CPU 0x38-byte statistics ring
++ *                                             (total records, mode hash, #mode==1)
++ *     The Q= lines are kept in a separate 512-entry in-memory text ring while
++ *     the display is off and are drained on display-on/Stop, exactly like the
++ *     sample records.  No file I/O happens while the display is off.
+  *     Every changed value produces a record in a 4096-entry in-memory ring
+  *     (KeQuerySystemTime + KeQueryPerformanceCounter).
+  *   - While the display is OFF (GUID_CONSOLE_DISPLAY_STATE == 0) the thread
+@@ -74,6 +91,13 @@
+  *     read.
+  *   - Every read is MmIsAddressValid()-checked at both ends and wrapped in
+  *     __try/__except.
++ *   - qcpep8250 is located through SystemModuleInformation like ntoskrnl.
++ *     Its PE headers are validated (MZ/PE/ARM64/PE32+) and the whole
++ *     context RVA range 0x1C7780..0x1C8088 must fall inside a non-discardable
++ *     image section (SizeOfImage is 0x240000 for the shipped driver).  Every
++ *     qcpep pointer is checked to be a canonical kernel VA, 8-byte aligned for
++ *     structs, MmIsAddressValid(), and every read again uses __try/__except.
++ *     The driver never writes to qcpep memory and never touches MMIO.
+  *   - Guard (Parameters\Guard, DWORD): if nonzero at start, the driver does
+  *     not read anything (Code 10 / STATUS_DEVICE_CONFIGURATION_ERROR).  If
+  *     zero, the driver writes Guard=1 + ZwFlushKey BEFORE the first kernel
+@@ -82,6 +106,9 @@
+  *     Guard=1 and blocks the next boot until the operator resets it.
+  *
+  * Build: clang-cl + lld-link, WDK 10.0.28000.2526, see ../build-elishnt.ps1.
++ * r7 adds only read-only qcpep observations; all r6 ntoskrnl fields, the
++ * registry parameter set, the Guard protocol, the sleep-no-I/O rule and the
++ * on-disk record format are unchanged.
+  */
+ 
+ #include <ntddk.h>
+@@ -106,6 +133,67 @@
+ #define RVA_GUID_LOW_POWER_EPOCH        0x000147C0UL  /* optional callback */
+ #define RVA_PPM_IDLE_VETO_BIAS          0x00C091B8UL  /* round 5: BYTE */
+ 
++/* ------------------------------------------------------------------ */
++/* qcpep8250.sys (Qualcomm PEP, SM8250).  The decompilation in          */
++/* C:\elish-pc\data\xe\elish-gpu\work\qcpep8250.c uses image base      */
++/* 0x140000000, so a live RVA = (decompiled address - 0x140000000).    */
++/* Facts:                                                              */
++/*   :12384-12388  FUN_14001cd88() returns &DAT_1401c7780 = ctx.       */
++/*   :44914        ctx+0x628 = pointer to the coordinated-state array.  */
++/*   :45009-45015  st = [[ctx+0x628] + id*8]; mode =                     */
++/*                   [[ctx+0x618] + mi*0xC0 + 0x28] + si*0xA8, with     */
++/*                   mi=[st+0x10], si=[st+0x14].                        */
++/*   :15571-15629  0x26A88 reads [mode+0x40]/[+0x48]/[+0x50] and calls  */
++/*                   them for op 1/2/3 (pre/exit/complete).            */
++/*   :18666-18703  0x30B10 walks [ctx+0x98] sleep sets, stride 0x158,   */
++/*                   descriptor pointer at [ctx+0xA0]+i*0x158+0x38      */
++/*                   (0x28-byte AMC entry).                             */
++/*   :15575-15589  0x26A88 indexes [ctx+0x8F0]+cpu*0x38; the per-CPU    */
++/*                   entry stores total/records and 0x18-byte records,  */
++/*                   mode at record+8 (FUN_1400264f8, :15353-15374).    */
++/* None of these reads is a write or an MMIO access.                    */
++/* ------------------------------------------------------------------ */
++#define QCPEP_CTX_RVA                   0x001C7780UL
++#define QCPEP_CTX_BYTES                 0x00000908UL  /* through ctx+0x8F8+4 */
++#define QCPEP_CTX_STATES                0x00000628UL  /* ptr -> state ptr[] */
++#define QCPEP_CTX_STATE_COUNT           0x00000630UL  /* ULONG, expected 3 */
++#define QCPEP_CTX_MODES                 0x00000618UL  /* ptr -> 0xC0 entries */
++#define QCPEP_CTX_MODE_COUNT            0x00000620UL  /* ULONG */
++#define QCPEP_CTX_SLEEP_COUNT           0x00000098UL  /* ULONG */
++#define QCPEP_CTX_SLEEP_ARRAY           0x000000A0UL  /* ptr -> 0x158 records */
++#define QCPEP_SLEEP_STRIDE              0x00000158UL
++#define QCPEP_SLEEP_DESC_OFF            0x00000038UL
++#define QCPEP_SLEEP_DESC_SIZE           0x00000028UL
++#define QCPEP_CTX_STAT_PTR              0x000008F0UL  /* per-CPU ring array */
++#define QCPEP_CTX_STAT_CPUS             0x000008F8UL  /* ULONG */
++#define QCPEP_STAT_STRIDE               0x00000038UL
++#define QCPEP_STAT_REC_PTR              0x00000020UL
++#define QCPEP_STAT_REC_CAP              0x00000028UL  /* ULONG slots */
++#define QCPEP_STAT_REC_HEAD             0x0000002CUL
++#define QCPEP_STAT_REC_TOTAL            0x00000030UL  /* cumulative ULONG */
++#define QCPEP_STAT_REC_STRIDE           0x00000018UL
++#define QCPEP_STAT_REC_MODE             0x00000008UL
++#define QCPEP_MODE_ENTRY                0x000000C0UL
++#define QCPEP_MODE_TABLE_PTR            0x00000028UL
++#define QCPEP_MODE_STRIDE               0x000000A8UL
++#define QCPEP_MODE_ENTER                0x00000040UL
++#define QCPEP_MODE_EXIT                 0x00000048UL
++#define QCPEP_MODE_COMPLETE             0x00000050UL
++#define QCPEP_MAX_STATES                4UL
++#define QCPEP_MAX_SLEEPS                3UL
++#define QCPEP_MAX_CPUS                  16UL
++#define QCPEP_MAX_SCAN_RECORDS          256UL
++
++/* One Q= line.  The Q ring is separate from the sample ring so the existing
++   journal record format is untouched.  512 * 5 s lines = 42 min of continuous
++   display-on output; while the display is off only one line per 30 s sleep
++   tick is produced, so a 1 h sleep uses 120 slots. */
++#define QLINE_SIZE                      1024UL
++#define QLINE_RECORDS                   512UL
++#define Q_CADENCE_100NS                 (5LL * 10000000LL)
++#define Q_RETRY_100NS                   (60LL * 10000000LL)
++
++
+ /* nt!PopFxSystemLatencyHint is deliberately NOT read in round 5.  The matching
+    PDB has no public or global record of that name, a raw string search of the
+    PDB finds nothing, and the only kd command that mentions it
+@@ -303,6 +391,21 @@ typedef struct _PLAT_STATIC {
+     UCHAR Have;                /* bit 1 latency, 2 breakeven, 4 platform, 8 enabled */
+ } PLAT_STATIC;
+ 
++/* r7: one buffered "Q=" diagnostic line.  Kept separate from SAMPLE_REC so no
++   existing journal field changes. */
++typedef struct _QLINE {
++    LARGE_INTEGER Time;
++    ULONG Len;
++    char Text[QLINE_SIZE];
++} QLINE, *PQLINE;
++
++/* qcpep discovery/unavailable reason.  Values are stable for the Q= text. */
++#define QREASON_NONE       0
++#define QREASON_MISSING    1
++#define QREASON_IMAGE      2
++#define QREASON_CTX_RVA    3
++#define QREASON_CTX_COUNT  4
++
+ typedef struct _EXT {
+     PDEVICE_OBJECT Self;
+     PDEVICE_OBJECT Lower;
+@@ -364,6 +467,19 @@ typedef struct _EXT {
+     PVOID DisplayHandle;
+     PVOID EpochHandle;
+ 
++    /* r7: qcpep8250 observer state (read-only). */
++    BOOLEAN QcpepTried;
++    BOOLEAN QcpepFound;
++    ULONG QcpepReason;             /* QREASON_* */
++    ULONG64 QcpepBase;
++    ULONG QcpepSize;
++    ULONG QcpepTimeStamp;
++    LARGE_INTEGER QcpepRetryAt;    /* absolute time of next discovery retry */
++    LARGE_INTEGER QcpepLastLog;    /* last Q= sample time */
++    QLINE *QRing;
++    ULONG64 QWriteSeq;
++    ULONG64 QFlushedSeq;
++
+     LARGE_INTEGER LastFlush;
+ } EXT, *PEXT;
+ 
+@@ -771,7 +887,7 @@ static BOOLEAN AsciiHasI(const char *S, const char *Needle)
+     return FALSE;
+ }
+ 
+-static NTSTATUS QueryNtBase(PULONG64 Base, PULONG Size)
++static NTSTATUS QueryModuleBase(const char *Needle, PULONG64 Base, PULONG Size)
+ {
+     ULONG Cap = 64UL * 1024UL;
+     ULONG Len = 0;
+@@ -816,7 +932,7 @@ static NTSTATUS QueryNtBase(PULONG64 Base, PULONG Size)
+ 
+         RtlCopyMemory(Name, M->FullPathName, 256);
+         Name[256] = 0;
+-        if (AsciiHasI(Name, "ntoskrnl")) {
++        if (AsciiHasI(Name, Needle)) {
+             *Base = (ULONG64)(ULONG_PTR)M->ImageBase;
+             *Size = M->ImageSize;
+             St = STATUS_SUCCESS;
+@@ -827,6 +943,11 @@ static NTSTATUS QueryNtBase(PULONG64 Base, PULONG Size)
+     return St;
+ }
+ 
++static NTSTATUS QueryNtBase(PULONG64 Base, PULONG Size)
++{
++    return QueryModuleBase("ntoskrnl", Base, Size);
++}
++
+ static ULONG64 ExportNtBase(VOID)
+ {
+     UNICODE_STRING N;
+@@ -947,6 +1068,449 @@ static BOOLEAN CheckRvas(PEXT E, PULONG BadRva, const char **BadName)
+     return TRUE;
+ }
+ 
++/* ------------------------------------------------------------------ */
++/* qcpep8250 read-only observer (r7)                                   */
++/* ------------------------------------------------------------------ */
++/* All reads below are observations only.  Nothing is written to qcpep,
++   no lock is taken, no MMIO is touched, and every dereference is guarded by
++   IsKernelVa + MmIsAddressValid + __try/__except through SafeRead*.  The
++   observer is best-effort: a failed sub-read prints "na"/"raw:0x..." or an
++   entire "Q=unavailable reason=..." line, and never fails the driver. */
++
++static const char *QcpepReasonName(ULONG Reason)
++{
++    switch (Reason) {
++    case QREASON_MISSING:   return "missing";
++    case QREASON_IMAGE:     return "bad-image";
++    case QREASON_CTX_RVA:   return "ctx-rva";
++    case QREASON_CTX_COUNT: return "ctx-count";
++    default:                return "none";
++    }
++}
++
++/* Locate qcpep8250.sys once (and retry every 60 s while it is absent),
++   validate its PE image and the context RVA range, then cache the base.
++   Called at PASSIVE_LEVEL only.  On failure QcpepFound stays FALSE and
++   QcpepReason explains why the Q= line says "unavailable". */
++static VOID QcpepInit(PEXT E, BOOLEAN Force, const LARGE_INTEGER *Now)
++{
++    ULONG64 Base = 0;
++    ULONG Size = 0, TimeStamp = 0;
++    ULONG Count = 0;
++    NTSTATUS St;
++
++    if (E->QcpepFound) return;
++    if (!Force && E->QcpepTried && E->QcpepRetryAt.QuadPart &&
++        Now->QuadPart < E->QcpepRetryAt.QuadPart) {
++        return;
++    }
++    E->QcpepTried = TRUE;
++    E->QcpepRetryAt.QuadPart = Now->QuadPart + Q_RETRY_100NS;
++
++    St = QueryModuleBase("qcpep", &Base, &Size);
++    if (!NT_SUCCESS(St) || !Base) {
++        E->QcpepReason = QREASON_MISSING;
++        return;
++    }
++    if (!ValidateImage((PVOID)Base, &Size, &TimeStamp)) {
++        E->QcpepReason = QREASON_IMAGE;
++        return;
++    }
++    /* The complete context (through ctx+0x8F8+4) must be inside a mapped,
++       non-discardable image section.  Shipped SizeOfImage is 0x240000 and
++       .data covers 0x183000..0x1D5BE8, so 0x1C7780..0x1C8088 is covered. */
++    if (!RvaInImage((PVOID)Base, QCPEP_CTX_RVA, QCPEP_CTX_BYTES)) {
++        E->QcpepReason = QREASON_CTX_RVA;
++        return;
++    }
++    if (!SafeRead32(Base + QCPEP_CTX_RVA + QCPEP_CTX_STATE_COUNT, &Count) ||
++        Count > 64) {
++        E->QcpepReason = QREASON_CTX_COUNT;
++        return;
++    }
++
++    E->QcpepBase = Base;
++    E->QcpepSize = Size;
++    E->QcpepTimeStamp = TimeStamp;
++    E->QcpepReason = QREASON_NONE;
++    E->QcpepRetryAt.QuadPart = 0;
++    E->QcpepFound = TRUE;
++}
++
++/* Print a callback pointer as an RVA when it points into the qcpep image,
++   otherwise as the raw value (requirement: RVA inside the image, raw outside). */
++static VOID SbQcpepPtr(PSB B, PEXT E, ULONG64 V)
++{
++    if (V == 0) {
++        SbCh(B, '0');
++        return;
++    }
++    if (E->QcpepBase && V >= E->QcpepBase &&
++        V - E->QcpepBase < (ULONG64)E->QcpepSize) {
++        SbStr(B, "0x");
++        SbHex(B, V - E->QcpepBase, 8);
++    } else {
++        SbStr(B, "raw:0x");
++        SbHex(B, V, 16);
++    }
++}
++
++/* Build exactly one "Q=" line.  Returns the length (including '\n').
++   Partial failures are rendered as na and counted in qbad; only an
++   unreadable context/count turns the whole line into Q=unavailable. */
++static ULONG QcpepBuildLine(PEXT E, const LARGE_INTEGER *Now,
++                            char *Out, ULONG Cap)
++{
++    SB B;
++    ULONG64 Ctx, Stats;
++    ULONG Sc = 0, N, I, Bad = 0;
++
++    SbInit(&B, Out, Cap);
++
++    if (!E->QcpepFound) {
++        SbStr(&B, "Q=unavailable reason=");
++        SbStr(&B, QcpepReasonName(E->QcpepReason));
++        SbStr(&B, " T=");
++        SbTime(&B, Now);
++        SbCh(&B, '\n');
++        return B.Len;
++    }
++
++    Ctx = E->QcpepBase + QCPEP_CTX_RVA;
++    if (!SafeRead32(Ctx + QCPEP_CTX_STATE_COUNT, &Sc) || Sc > 64) {
++        SbStr(&B, "Q=unavailable reason=ctx-count T=");
++        SbTime(&B, Now);
++        SbCh(&B, '\n');
++        return B.Len;
++    }
++
++    SbStr(&B, "Q=T=");
++    SbTime(&B, Now);
++    SbStr(&B, " qcpep=ok base=0x");
++    SbHex(&B, E->QcpepBase, 16);
++    SbStr(&B, " sz=0x");
++    SbHex(&B, E->QcpepSize, 8);
++    SbStr(&B, " ts=0x");
++    SbHex(&B, E->QcpepTimeStamp, 8);
++    SbStr(&B, " ctx=0x");
++    SbHex(&B, Ctx, 16);
++    SbStr(&B, " st=");
++    SbU64(&B, Sc);
++
++    /* 1) coordinated states -> mode table -> enter/exit/complete callbacks */
++    N = Sc;
++    if (N > QCPEP_MAX_STATES) N = QCPEP_MAX_STATES;
++    for (I = 0; I < N; ++I) {
++        ULONG64 StArr = 0, St = 0, ModesBase = 0, ModeEntry = 0;
++        ULONG64 Table = 0, Mode;
++        ULONG Mi = 0, Si = 0, Mc = 0, Ec = 0;
++        BOOLEAN McOk, EcOk;
++        ULONG64 En = 0, Ex = 0, Cm = 0;
++
++        SbStr(&B, " s");
++        SbU64(&B, I);
++        SbCh(&B, '=');
++
++        /* ctx+0x628 is a POINTER to the coordinated-state array
++           (qcpep8250.c:44914 stores coordinatedModesArray there), not an
++           inline array.  st = *(StArr + i*8). */
++        if (!SafeRead64(Ctx + QCPEP_CTX_STATES, &StArr) ||
++            !StArr || !IsKernelVa(StArr) || (StArr & 7) != 0 ||
++            !MmIsAddressValid((PVOID)StArr) ||
++            !SafeRead64(StArr + (ULONG64)I * 8, &St) ||
++            !St || !IsKernelVa(St) || (St & 7) != 0 ||
++            !MmIsAddressValid((PVOID)St) ||
++            !SafeRead32(St + 0x10, &Mi) ||
++            !SafeRead32(St + 0x14, &Si) ||
++            Mi > 64 || Si > 64) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        /* 0x26A88 also bounds the mode-table index by [ctx+0x620]
++           (qcpep8250.c:15460); use it when readable. */
++        McOk = SafeRead32(Ctx + QCPEP_CTX_MODE_COUNT, &Mc);
++        if (McOk && (Mc == 0 || Mc > 256 || Mi >= Mc)) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        /* mode entry = [ctx+0x618] + mi*0xC0; table = *(entry+0x28)
++           (qcpep8250.c:45013-45015 has the same extra dereference). */
++        if (!SafeRead64(Ctx + QCPEP_CTX_MODES, &ModesBase) ||
++            !ModesBase || !IsKernelVa(ModesBase) ||
++            (ModesBase & 7) != 0 ||
++            !MmIsAddressValid((PVOID)ModesBase)) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        ModeEntry = ModesBase + (ULONG64)Mi * QCPEP_MODE_ENTRY;
++        if (!IsKernelVa(ModeEntry) || !MmIsAddressValid((PVOID)ModeEntry)) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        /* The mode entry's own count at +0x20 bounds si
++           (qcpep8250.c:15460-15463). */
++        EcOk = SafeRead32(ModeEntry + 0x20, &Ec);
++        if (EcOk && (Ec == 0 || Ec > 256 || Si >= Ec)) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        if (!SafeRead64(ModeEntry + QCPEP_MODE_TABLE_PTR, &Table) ||
++            !Table || !IsKernelVa(Table) || (Table & 7) != 0 ||
++            !MmIsAddressValid((PVOID)Table)) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        Mode = Table + (ULONG64)Si * QCPEP_MODE_STRIDE;
++        if (!IsKernelVa(Mode) || !MmIsAddressValid((PVOID)Mode) ||
++            !SafeRead64(Mode + QCPEP_MODE_ENTER, &En) ||
++            !SafeRead64(Mode + QCPEP_MODE_EXIT, &Ex) ||
++            !SafeRead64(Mode + QCPEP_MODE_COMPLETE, &Cm)) {
++            SbStr(&B, "na");
++            ++Bad;
++            continue;
++        }
++        SbStr(&B, "mi=");
++        SbU64(&B, Mi);
++        SbStr(&B, ",si=");
++        SbU64(&B, Si);
++        SbStr(&B, ",en=");
++        SbQcpepPtr(&B, E, En);
++        SbStr(&B, ",ex=");
++        SbQcpepPtr(&B, E, Ex);
++        SbStr(&B, ",cm=");
++        SbQcpepPtr(&B, E, Cm);
++    }
++
++    /* 2) sleep-AMC set count and the first 3 0x28-byte descriptors */
++    {
++        ULONG Sn = 0;
++        ULONG64 SleepArr = 0;
++        BOOLEAN ArrOk;
++
++        /* ctx+0xA0 is a POINTER to the sleep-set array
++           (qcpep8250.c:18687-18702 dereferences it before adding i*0x158). */
++        ArrOk = SafeRead64(Ctx + QCPEP_CTX_SLEEP_ARRAY, &SleepArr) &&
++                SleepArr && IsKernelVa(SleepArr) && (SleepArr & 7) == 0 &&
++                MmIsAddressValid((PVOID)SleepArr);
++        if (!SafeRead32(Ctx + QCPEP_CTX_SLEEP_COUNT, &Sn)) {
++            SbStr(&B, " sl=na");
++            ++Bad;
++        } else {
++            SbStr(&B, " sl=");
++            SbU64(&B, Sn);
++            N = Sn;
++            if (N > QCPEP_MAX_SLEEPS) N = QCPEP_MAX_SLEEPS;
++            for (I = 0; I < N; ++I) {
++                ULONG64 P = 0;
++                UCHAR D[QCPEP_SLEEP_DESC_SIZE];
++                ULONG Type = 0;
++                ULONG J;
++
++                SbStr(&B, " a");
++                SbU64(&B, I);
++                SbCh(&B, '=');
++                if (!ArrOk ||
++                    !SafeRead64(SleepArr +
++                                    (ULONG64)I * QCPEP_SLEEP_STRIDE +
++                                    QCPEP_SLEEP_DESC_OFF, &P) ||
++                    !P || !IsKernelVa(P) ||
++                    !SafeReadBytes(P, D, sizeof(D))) {
++                    SbStr(&B, "na");
++                    ++Bad;
++                    continue;
++                }
++                RtlCopyMemory(&Type, D, sizeof(Type));
++                SbStr(&B, "t");
++                SbU64(&B, Type);
++                SbCh(&B, ':');
++                for (J = 0; J < 16; ++J) SbHex(&B, D[J], 2);
++            }
++        }
++    }
++
++    /* 3) per-CPU statistics ring: total, hash of record mode values, #mode==1 */
++    if (!SafeRead64(Ctx + QCPEP_CTX_STAT_PTR, &Stats) ||
++        !Stats || !IsKernelVa(Stats) || (Stats & 7) != 0 ||
++        !MmIsAddressValid((PVOID)Stats)) {
++        SbStr(&B, " cp=na");
++        ++Bad;
++    } else {
++        ULONG Cpus = 0;
++
++        if (!SafeRead32(Ctx + QCPEP_CTX_STAT_CPUS, &Cpus)) {
++            SbStr(&B, " cp=na");
++            ++Bad;
++        } else {
++            if (Cpus > QCPEP_MAX_CPUS) Cpus = QCPEP_MAX_CPUS;
++            SbStr(&B, " cpus=");
++            SbU64(&B, Cpus);
++            for (I = 0; I < Cpus; ++I) {
++                ULONG64 Ent = Stats + (ULONG64)I * QCPEP_STAT_STRIDE;
++                ULONG64 Rec = 0;
++                ULONG Cap = 0, Head = 0, Total = 0, J;
++                ULONG Hash = 2166136261UL, N1 = 0;
++                BOOLEAN Fail = FALSE;
++
++                if (!IsKernelVa(Ent) || !MmIsAddressValid((PVOID)Ent) ||
++                    !SafeRead64(Ent + QCPEP_STAT_REC_PTR, &Rec) ||
++                    !SafeRead32(Ent + QCPEP_STAT_REC_CAP, &Cap) ||
++                    !SafeRead32(Ent + QCPEP_STAT_REC_HEAD, &Head) ||
++                    !SafeRead32(Ent + QCPEP_STAT_REC_TOTAL, &Total) ||
++                    !Rec || !IsKernelVa(Rec) || Cap == 0) {
++                    Fail = TRUE;
++                }
++                if (!Fail) {
++                    if (Cap > QCPEP_MAX_SCAN_RECORDS)
++                        Cap = QCPEP_MAX_SCAN_RECORDS;
++                    for (J = 0; J < Cap; ++J) {
++                        ULONG M = 0;
++
++                        if (!SafeRead32(Rec + (ULONG64)J * QCPEP_STAT_REC_STRIDE +
++                                            QCPEP_STAT_REC_MODE, &M)) {
++                            Fail = TRUE;
++                            break;
++                        }
++                        Hash = (Hash ^ M) * 16777619UL;
++                        if (M == 1) ++N1;
++                    }
++                }
++                SbStr(&B, " c");
++                SbU64(&B, I);
++                SbCh(&B, '=');
++                if (Fail) {
++                    SbStr(&B, "na");
++                    ++Bad;
++                } else {
++                    /* total:hash:n1:scanned(cap), head is shown for context */
++                    SbU64(&B, Total);
++                    SbCh(&B, ':');
++                    SbHex(&B, Hash, 8);
++                    SbCh(&B, ':');
++                    SbU64(&B, N1);
++                    SbCh(&B, ':');
++                    SbU64(&B, Cap);
++                    SbCh(&B, ':');
++                    SbU64(&B, Head);
++                }
++            }
++        }
++    }
++
++    if (Bad) {
++        SbStr(&B, " qbad=");
++        SbU64(&B, Bad);
++    }
++    SbCh(&B, '\n');
++
++    if (B.Ovf && B.Cap > 16) {
++        B.Buf[B.Cap - 3] = '~';
++        B.Buf[B.Cap - 2] = '\n';
++        B.Buf[B.Cap - 1] = 0;
++        B.Len = B.Cap - 2;
++    }
++    return B.Len;
++}
++
++/* Store one Q= line in the separate in-memory ring.  With no ring, write it
++   directly only when file I/O is currently allowed. */
++static VOID QAppend(PEXT E, const char *Text, ULONG Len,
++                    const LARGE_INTEGER *Now)
++{
++    QLINE *L;
++    ULONG64 Seq;
++
++    if (!Text || Len == 0) return;
++    if (!E->QRing) {
++        if (!SleepIoSuppressed(E)) LogWrite(E, Text, Len, TRUE);
++        return;
++    }
++    Seq = ++E->QWriteSeq;
++    L = &E->QRing[(Seq - 1) % QLINE_RECORDS];
++    if (Len >= QLINE_SIZE) Len = QLINE_SIZE - 1;
++    L->Time = *Now;
++    L->Len = Len;
++    RtlCopyMemory(L->Text, Text, Len);
++    L->Text[Len] = 0;
++}
++
++/* Drain buffered Q= lines.  Honours the same no-I/O-while-display-off gate as
++   the sample ring; DrainAll is used on display-on and Stop. */
++static VOID QFlush(PEXT E, BOOLEAN DrainAll)
++{
++    SB B;
++    ULONG64 First, Lost, S, LastGood;
++
++    if (!E->QRing || !E->LogBuf) return;
++    if (SleepIoSuppressed(E)) return;
++
++    for (;;) {
++        if (E->QWriteSeq == E->QFlushedSeq) return;
++
++        First = E->QFlushedSeq + 1;
++        Lost = 0;
++        if (E->QWriteSeq - First + 1 > QLINE_RECORDS) {
++            ULONG64 NewFirst = E->QWriteSeq - QLINE_RECORDS + 1;
++            Lost = NewFirst - First;
++            First = NewFirst;
++        }
++
++        SbInit(&B, E->LogBuf, E->LogBufSize);
++        if (Lost) {
++            SbStr(&B, "# q ring overflow: dropped ");
++            SbU64(&B, Lost);
++            SbStr(&B, " oldest Q lines\n");
++        }
++        LastGood = First - 1;
++        for (S = First; S <= E->QWriteSeq; ++S) {
++            PQLINE L = &E->QRing[(S - 1) % QLINE_RECORDS];
++
++            if (B.Len + L->Len + 1 >= B.Cap) break;
++            RtlCopyMemory(B.Buf + B.Len, L->Text, L->Len);
++            B.Len += L->Len;
++            B.Buf[B.Len] = 0;
++            LastGood = S;
++        }
++        if (LastGood < First) return;
++        /* DrainAll (display-on/Stop) forces a cache flush; the ordinary 5 s
++           Q line relies on FILE_WRITE_THROUGH like the periodic sample flush. */
++        if (!B.Len || !LogWrite(E, B.Buf, B.Len, DrainAll)) return;
++        E->QFlushedSeq = LastGood;
++        if (!DrainAll) return;
++    }
++}
++
++/* Cadence gate: at most one Q= sample per 5 s.  The thread only runs this at
++   the display-off sleep tick (30 s) while the panel is off, so the sleep
++   journal is not disturbed; the lines are buffered and drained on wake. */
++static VOID QcpepTick(PEXT E, const LARGE_INTEGER *Now, BOOLEAN Force)
++{
++    char Line[QLINE_SIZE];
++    ULONG Len;
++
++    if (!Force && E->QcpepLastLog.QuadPart != 0 &&
++        Now->QuadPart - E->QcpepLastLog.QuadPart < Q_CADENCE_100NS) {
++        return;
++    }
++    /* Do not run a module-list query while the panel is off: if the driver was
++       missing at Start, the already-cached reason is reported and discovery is
++       retried after wake.  Found drivers need no query at all. */
++    if (!(E->QcpepTried && !E->QcpepFound &&
++          E->DisplayKnown && E->DisplayValue == 0)) {
++        QcpepInit(E, FALSE, Now);
++    }
++    E->QcpepLastLog = *Now;
++    Len = QcpepBuildLine(E, Now, Line, sizeof(Line));
++    if (Len == 0) return;
++    QAppend(E, Line, Len, Now);
++    QFlush(E, FALSE);
++}
++
+ /* ------------------------------------------------------------------ */
+ /* value sampling                                                      */
+ /* ------------------------------------------------------------------ */
+@@ -1847,6 +2411,8 @@ static VOID ThreadProc(PVOID Context)
+                 /* Display is on: write everything buffered during sleep
+                    right after this first sample. */
+                 FlushLogEx(E, TRUE, TRUE);
++                /* Drain the Q= lines buffered during sleep as well. */
++                QFlush(E, TRUE);
+             } else {
+                 E->PostOnPending = FALSE;
+                 /* Suppressed while the display is off (no-op unless
+@@ -1928,6 +2494,11 @@ static VOID ThreadProc(PVOID Context)
+             }
+         }
+ 
++        /* r7: read-only qcpep observation, at most once per 5 s.  While the
++           display is off this is reached once per 30 s sleep tick and the line
++           is buffered, so no I/O and no extra wakeups are added. */
++        QcpepTick(E, &Now, FALSE);
++
+         if (!SleepIoSuppressed(E)) {
+             LONGLONG Period = DisplayOff ? FLUSH_PERIOD_OFF_100NS
+                                          : FLUSH_PERIOD_ON_100NS;
+@@ -1941,6 +2512,7 @@ static VOID ThreadProc(PVOID Context)
+     /* Drain whatever is left before the thread exits; suppressed while the
+        display is off unless Stop is already in progress. */
+     FlushLogEx(E, TRUE, TRUE);
++    QFlush(E, TRUE);
+     PsTerminateSystemThread(STATUS_SUCCESS);
+ }
+ 
+@@ -1986,11 +2558,21 @@ static NTSTATUS AllocResources(PEXT E)
+                                             LOG_BUF_SIZE, ELISHNT_TAG);
+         E->LogBufSize = LOG_BUF_SIZE;
+     }
++    /* Optional: if this allocation fails the driver still starts, but Q= lines
++       are then only written while file I/O is allowed (never during sleep). */
++    if (!E->QRing) {
++        E->QRing = (QLINE *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
++                                            QLINE_RECORDS * sizeof(QLINE),
++                                            ELISHNT_TAG);
++    }
+     if (!E->Ring || !E->LogBuf) return STATUS_INSUFFICIENT_RESOURCES;
+     RtlZeroMemory(E->Ring, RING_RECORDS * sizeof(SAMPLE_REC));
+     RtlZeroMemory(E->LogBuf, LOG_BUF_SIZE);
++    if (E->QRing) RtlZeroMemory(E->QRing, QLINE_RECORDS * sizeof(QLINE));
+     E->WriteSeq = 0;
+     E->FlushedSeq = 0;
++    E->QWriteSeq = 0;
++    E->QFlushedSeq = 0;
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -2008,8 +2590,14 @@ static VOID ReleaseResources(PEXT E)
+         ExFreePoolWithTag(E->LogBuf, ELISHNT_TAG);
+         E->LogBuf = NULL;
+     }
++    if (E->QRing) {
++        ExFreePoolWithTag(E->QRing, ELISHNT_TAG);
++        E->QRing = NULL;
++    }
+     E->WriteSeq = 0;
+     E->FlushedSeq = 0;
++    E->QWriteSeq = 0;
++    E->QFlushedSeq = 0;
+     E->HavePrev = FALSE;
+     E->DeferLen = 0;
+     E->DeferBuf[0] = 0;
+@@ -2114,7 +2702,7 @@ static VOID LogStartHeader(PEXT E)
+ 
+     if (!E->LogBuf) return;
+     SbInit(&B, E->LogBuf, E->LogBufSize);
+-    SbStr(&B, "# elishnt start build=");
++    SbStr(&B, "# elishnt start ver=r7 build=");
+     SbU64(&B, E->Build);
+     SbStr(&B, " ubr=");
+     SbU64(&B, E->Ubr);
+@@ -2130,12 +2718,25 @@ static VOID LogStartHeader(PEXT E)
+     SbU64(&B, E->LogLines);
+     SbStr(&B, " sleepflush=");
+     SbU64(&B, E->SleepFlush ? 1 : 0);
++    SbStr(&B, " qcpep=");
++    SbStr(&B, E->QcpepFound ? "ok" : "missing");
+     SbCh(&B, '\n');
+     SbStr(&B, "# ntbase=0x");
+     SbHex(&B, E->NtBase, 16);
+     SbStr(&B, " epoch_guid=");
+     SbStr(&B, E->HaveEpochGuid ? "yes" : "no");
+     SbCh(&B, '\n');
++    SbStr(&B, "# qcpep base=0x");
++    SbHex(&B, E->QcpepBase, 16);
++    SbStr(&B, " size=0x");
++    SbHex(&B, E->QcpepSize, 8);
++    SbStr(&B, " ts=0x");
++    SbHex(&B, E->QcpepTimeStamp, 8);
++    SbStr(&B, " ctx_rva=0x");
++    SbHex(&B, QCPEP_CTX_RVA, 8);
++    SbStr(&B, " reason=");
++    SbStr(&B, QcpepReasonName(E->QcpepReason));
++    SbCh(&B, '\n');
+     SbStr(&B, "# rva idx=0x");
+     SbHex(&B, RVA_PPM_DRIPS_STATE_INDEX, 8);
+     SbStr(&B, " mask=0x");
+@@ -2244,6 +2845,16 @@ static NTSTATUS Start(PEXT E)
+     E->SleepFlush = FALSE;
+     E->DeferLen = 0;
+     E->DeferBuf[0] = 0;
++    E->QcpepTried = FALSE;
++    E->QcpepFound = FALSE;
++    E->QcpepReason = QREASON_NONE;
++    E->QcpepBase = 0;
++    E->QcpepSize = 0;
++    E->QcpepTimeStamp = 0;
++    E->QcpepRetryAt.QuadPart = 0;
++    E->QcpepLastLog.QuadPart = 0;
++    E->QWriteSeq = 0;
++    E->QFlushedSeq = 0;
+ 
+     St = AllocResources(E);
+     if (!NT_SUCCESS(St)) return St;
+@@ -2385,6 +2996,10 @@ static NTSTATUS Start(PEXT E)
+     /* Static platform-state fields: one read here, one "# static" line. */
+     ReadPlatformStatics(E, V.StateCount);
+ 
++    /* r7: qcpep discovery/validation is still under the armed Guard, so a
++       bugcheck in these first reads leaves Guard=1 for the next boot. */
++    QcpepInit(E, TRUE, &Now);
++
+     /* The first cycle completed: it is now safe to disarm the guard. */
+     St = RegSetDword(E->ParamsKey, L"Guard", 0);
+     if (NT_SUCCESS(St)) St = ZwFlushKey(E->ParamsKey);
+@@ -2402,6 +3017,8 @@ static NTSTATUS Start(PEXT E)
+     LogStaticLine(E);
+     LogOptFails(E, &Now);
+     FlushLog(E, TRUE);
++    /* First Q= line after the start block; then at most one per 5 s. */
++    QcpepTick(E, &Now, TRUE);
+     E->LastFlush = Now;
+ 
+     KeInitializeEvent(&E->StopEvent, NotificationEvent, FALSE);
+@@ -2459,6 +3076,7 @@ static VOID Stop(PEXT E)
+ 
+     if (E->LogBuf) {
+         FlushLogEx(E, TRUE, TRUE);
++        QFlush(E, TRUE);
+         LogString(E, "# elishnt stop");
+     }
+     E->Started = FALSE;

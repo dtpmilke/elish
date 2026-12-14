@@ -1,0 +1,53 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Display
+ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+Provider=%ProviderName%
+CatalogFile=ElishA650Render.cat
+DriverVer=12/13/2026,0.7.43.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDesc%=Install,ROOT\ELISHA650RENDER
+
+[Install]
+CopyFiles=DriverCopy
+
+[Install.Services]
+AddService=ElishA650Render,0x00000002,Service
+
+[Service]
+DisplayName=%ServiceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ElishA650Render.sys
+
+[DriverCopy]
+ElishA650Render.sys
+a650_gmu.bin
+a650_sqe.fw
+
+[SourceDisksNames]
+1=%DiskName%,,
+
+[SourceDisksFiles]
+ElishA650Render.sys=1
+a650_gmu.bin=1
+a650_sqe.fw=1
+
+[DestinationDirs]
+DriverCopy=13
+
+[Strings]
+ProviderName="Elish GPU Project"
+DeviceDesc="Elish A650 Render-Only Prototype"
+ServiceDesc="Elish A650 Render-Only Prototype"
+DiskName="Elish A650 Render-Only Package"
+
+
+
+

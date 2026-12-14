@@ -1,0 +1,4 @@
+Offline only. Trace GraphicsGmuPT creation and interface roles in pinned qcdx/qcsmmu. Cross-check DDR route against live BCM capture. python -B trace.py and python -B verify.py, python -B ../gpu0-trial-20261213/kd-icb/verify-live.py. Require exact hashes and instruction checks. Risk 1 mistaken ABI or power ownership. No signing/device/changes to drivers.
+Additional offline evidence. .\layout.ps1 for ARM64 WDK MDL offsets. python -B pages.py to check provider input, imports, boundary cases and MDL evidence. No code runs in kernel.
+Follow-up PC only. python -B flow.py and python -B check-flow.py. Track HFI allocations, object/range calls and translation visibility. Require exact binary and branch checks. Avoid confusing synchronisation with cache flush.
+ICACHE branch. python -B icache.py verifies indexed H+1558, embedded reservations vs linux-firmware, fixed vs dynamic and alignment. No device.

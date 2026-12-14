@@ -1,0 +1,277 @@
+--- /mnt/c/elish-pc/data/share/src/nvtbb-wdt/nvtbb.c	2026-11-04 09:52:36.146908300 +0400
++++ nvtbb-wdt/nvtbb.c	2026-11-05 01:33:30.908453300 +0400
+@@ -186,6 +186,7 @@
+ static volatile ULONG *gTlmm;   /* VA GPIO8 ctl; шаг 0x1000 байт на пин */
+ static BOOLEAN         gMosi;   /* текущий уровень MOSI */
+ static BOOLEAN         gSlow;   /* запасной медленный режим (обратное чтение после каждой записи) */
++static volatile LONG   gMmioOff; /* 1 = D0Exit: MMIO/SPI запрещён — примитивы не трогают железо */
+ 
+ #define PIN_CTL(n) ((PULONG)(gTlmm + ((n) - 8) * 0x400))
+ #define PIN_IO(n)  ((PULONG)(gTlmm + ((n) - 8) * 0x400 + 1))
+@@ -193,6 +194,7 @@
+ static __forceinline VOID
+ PinOut(ULONG Pin, BOOLEAN High)
+ {
++    if (gMmioOff) return;
+     WRITE_REGISTER_ULONG(PIN_IO(Pin), High ? 2 : 0);
+     (VOID)READ_REGISTER_ULONG(PIN_IO(Pin));
+ }
+@@ -200,6 +202,7 @@
+ static VOID
+ BbSetup(VOID)
+ {
++    if (gMmioOff) return;
+     /* выходы: func 0, 2 мА, без подтяжки, OE (bit9); MISO: вход с подтяжкой вниз */
+     PinOut(PIN_CS, TRUE);
+     PinOut(PIN_CLK, FALSE);
+@@ -217,6 +220,7 @@
+ {
+     ULONG n;
+ 
++    if (gMmioOff) return;
+     PinOut(PIN_CS, TRUE);
+     for (n = PIN_MISO; n <= PIN_CS; n++) {
+         WRITE_REGISTER_ULONG(PIN_CTL(n), (1 << 2) | (2 << 6));
+@@ -232,6 +236,7 @@
+ static __forceinline VOID
+ BbMosi(BOOLEAN High)
+ {
++    if (gMmioOff) return;
+     if (High != gMosi) {
+         WRITE_REGISTER_ULONG(PIN_IO(PIN_MOSI), High ? 2 : 0);
+         gMosi = High;
+@@ -245,6 +250,7 @@
+     UCHAR In = 0;
+ 
+     for (b = 0; b < 8; b++) {
++        if (gMmioOff) return 0;
+         PinOut(PIN_MOSI, (Out & (0x80 >> b)) != 0);
+         PinOut(PIN_CLK, TRUE);
+         In = (UCHAR)((In << 1) | (READ_REGISTER_ULONG(PIN_IO(PIN_MISO)) & 1));
+@@ -266,6 +272,7 @@
+     }
+ 
+     for (b = 0; b < 8; b++) {
++        if (gMmioOff) return 0;
+         BbMosi((Out & (0x80 >> b)) != 0);
+         In = (UCHAR)((In << 1) | (READ_REGISTER_ULONG(PIN_IO(PIN_MISO)) & 1));
+         WRITE_REGISTER_ULONG(PIN_IO(PIN_CLK), 2);
+@@ -286,6 +293,7 @@
+     }
+ 
+     for (b = 0; b < 8; b++) {
++        if (gMmioOff) return;
+         BbMosi((Out & (0x80 >> b)) != 0);
+         WRITE_REGISTER_ULONG(PIN_IO(PIN_CLK), 2);
+         WRITE_REGISTER_ULONG(PIN_IO(PIN_CLK), 0);
+@@ -296,6 +304,7 @@
+ NvtWriteRaw(UCHAR First, const UCHAR *Data, ULONG Len)
+ {
+     ULONG i;
++    if (gMmioOff) return;
+     ATOMIC_BEGIN();
+ 
+     PinOut(PIN_CS, FALSE);
+@@ -312,6 +321,7 @@
+ NvtReadRaw(UCHAR Addr, UCHAR *Out, ULONG Len)
+ {
+     ULONG i;
++    if (gMmioOff) return;
+     ATOMIC_BEGIN();
+ 
+     PinOut(PIN_CS, FALSE);
+@@ -385,6 +395,7 @@
+     NvtWriteAddr(NVT_ENG_RST_ADDR, 0x5A);
+     SleepMs(10);
+     for (Retry = 0; Retry < 5; Retry++) {
++        if (gMmioOff) return FALSE;
+         NvtBootloaderReset();
+         NvtReadAt(NVT_CHIP_VER_TRIM_ADDR, Id, 6);
+         NvtLog("chip ver trim: %02x %02x %02x %02x %02x %02x\r\n", Id[0], Id[1], Id[2], Id[3], Id[4], Id[5]);
+@@ -479,6 +490,7 @@
+     UCHAR B[8];
+     ULONG List, Sram, Bin, Left, Len, i;
+ 
++    if (gMmioOff) return FALSE;
+     NvtBootloaderReset();
+     SetBldCrcBank(ILM_DES_ADDR, gMap[0].SramAddr, ILM_LENGTH_ADDR, gMap[0].Size, G_ILM_CHECKSUM_ADDR, gMap[0].Crc);
+     SetBldCrcBank(DLM_DES_ADDR, gMap[1].SramAddr, DLM_LENGTH_ADDR, gMap[1].Size, G_DLM_CHECKSUM_ADDR, gMap[1].Crc);
+@@ -511,6 +523,7 @@
+     }
+ 
+     for (i = 0; i < 200; i++) {
++        if (gMmioOff) return FALSE;
+         NvtReadAt(SPI_DMA_TX_INFO, B, 1);
+         if (B[0] == 0) {
+             break;
+@@ -533,6 +546,7 @@
+ 
+     NvtSetPage(EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE);
+     for (i = 0; i <= 50; i++) {
++        if (gMmioOff) return FALSE;
+         NvtReadRaw(EVENT_MAP_RESET_COMPLETE, B, 5);
+         if (B[0] >= RESET_STATE_INIT && B[0] <= RESET_STATE_MAX) {
+             NvtLog("fw reset state %02x after %u0 ms\r\n", B[0], i);
+@@ -600,11 +614,11 @@
+     PVOID     Thread;
+     KEVENT    StopEvent;
+     PVOID     TlmmVa;
++    volatile LONG TimerRes;    /* 1 = ExSetTimerResolution(10000,TRUE) выставлен; парность On/Off через Interlocked* */
+ #ifdef NVT_FIX_D0
+     KEVENT    PauseEvent;     /* notification: D0Exit установил, поток должен припарковаться */
+     KEVENT    ResumeEvent;    /* notification: D0Entry установил */
+     KEVENT    ParkedEvent;    /* notification: поток припарковался */
+-    BOOLEAN   TimerRes;       /* ExSetTimerResolution(10000,TRUE) выставлен потоком */
+ #endif
+ } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+ 
+@@ -729,6 +743,7 @@
+ {
+     UCHAR T[8], R[2], V[2];
+ 
++    if (gMmioOff) return;
+     NvtReadAt(NVT_CHIP_VER_TRIM_ADDR, T, 6);
+     NvtReadAt(EVENT_BUF_ADDR | EVENT_MAP_RESET_COMPLETE, R, 1);
+     NvtReadAt(EVENT_BUF_ADDR | EVENT_MAP_FWINFO, V, 2);
+@@ -740,6 +755,24 @@
+            T[0], T[1], T[2], T[3], T[4], T[5], R[0], V[0], V[1]);
+ }
+ 
++/* ExSetTimerResolution — глобальный счётчик запросов: каждому (10000,TRUE) ровно один (0,FALSE).
++   CAS-флаг делает парность конструктивной (кто бы ни вызвал — On/Off ровно по одному разу). */
++static VOID
++NvtTimerResOn(PDEVICE_CONTEXT Ctx)
++{
++    if (InterlockedCompareExchange(&Ctx->TimerRes, 1, 0) == 0) {
++        ExSetTimerResolution(10000, TRUE);
++    }
++}
++
++static VOID
++NvtTimerResOff(PDEVICE_CONTEXT Ctx)
++{
++    if (InterlockedCompareExchange(&Ctx->TimerRes, 0, 1) == 1) {
++        ExSetTimerResolution(0, FALSE);
++    }
++}
++
+ #ifdef NVT_FIX_D0
+ /* Ожидание следующего витка опроса. TRUE = продолжать, FALSE = остановка. В паузе (D0Exit) таймер ядра отпущен,
+    поток спит без таймаута и не трогает SPI. */
+@@ -758,10 +791,7 @@
+         return FALSE;
+     }
+     /* пауза */
+-    if (Ctx->TimerRes) {
+-        ExSetTimerResolution(0, FALSE);
+-        Ctx->TimerRes = FALSE;
+-    }
++    NvtTimerResOff(Ctx);
+     NvtLog("d0: poll parked\r\n");
+     KeSetEvent(&Ctx->ParkedEvent, IO_NO_INCREMENT, FALSE);
+     Obj[1] = &Ctx->ResumeEvent;
+@@ -769,8 +799,10 @@
+     if (St == STATUS_WAIT_0) {
+         return FALSE;
+     }
+-    ExSetTimerResolution(10000, TRUE);
+-    Ctx->TimerRes = TRUE;
++    if (Timeout->QuadPart == -80000) {   /* активный темп (8 мс): 1 мс снова нужен; idle включится в витке */
++        NvtTimerResOn(Ctx);
++    }
++    BbSetup();   /* транзакция могла быть прервана посреди байта: CS/пины в известное состояние */
+     NvtLog("d0: poll resumed\r\n");
+     return TRUE;
+ }
+@@ -866,10 +898,7 @@
+            (B[4] << 8) | B[5], (B[6] << 8) | B[7]);
+     NvtDiag("after fw");
+ 
+-    ExSetTimerResolution(10000, TRUE);
+-#ifdef NVT_FIX_D0
+-    Ctx->TimerRes = TRUE;
+-#endif
++    NvtTimerResOn(Ctx);
+     Timeout.QuadPart = -80000;   /* 8 мс */
+ #ifdef NVT_WDT_STATS
+     StartMs = KeQueryPerformanceCounter(NULL).QuadPart * 1000 / Freq.QuadPart;
+@@ -897,9 +926,11 @@
+         /* темп следующего ожидания; решение на входе витка, чтобы работало и на «мусорных» кадрах (continue) */
+         if (WdtRun == 0 && NowMs - LastActiveMs >= NVT_IDLE_AFTER_MS) {
+             Timeout.QuadPart = -(LONGLONG)NVT_IDLE_POLL_MS * 10000;
++            NvtTimerResOff(Ctx);   /* 60 мс квантуется и так: 1 мс в простое держит DRIPS=0 */
+             SlowPolls++;
+         } else {
+             Timeout.QuadPart = -80000;
++            NvtTimerResOn(Ctx);    /* активность —1 мс снова нужен опросу */
+         }
+ #endif
+         /* статистика: каждые ~2 с первые 2 минуты, потом каждые ~20 с */
+@@ -918,6 +949,7 @@
+           перезаливаем. Постоянный «мусор» до первого касания после загрузки прошивки — норма.
+         */
+         if (WdtRun >= NVT_WDT_FRAMES) {
++            if (gMmioOff) continue;   /* D0Exit: перезаливку не начинаем, идём парковаться */
+             Reloads++;
+ #ifdef NVT_WDT_STATS
+             if (Reloads <= 2000 || Reloads % 100 == 0) {
+@@ -932,6 +964,7 @@
+ #ifdef NVT_FIX_IDLEPOLL
+             LastActiveMs = KeQueryPerformanceCounter(NULL).QuadPart * 1000 / Freq.QuadPart;
+             Timeout.QuadPart = -80000;
++            NvtTimerResOn(Ctx);    /* перезаливка = активность */
+ #endif
+             BbSetup();
+             for (Try = 0; Try < 3 && !NvtDownloadOnce(gNvtFw); Try++) {
+@@ -956,6 +989,7 @@
+             NvtReadRaw(0x00, P, POINT_DATA_LEN);
+             ATOMIC_END();
+         }
++        if (gMmioOff) continue;   /* D0Exit: не разбираем кадр, идём парковаться в NvtWaitTick */
+ 
+         Frames++;
+         for (i = 0; i < 6 && (P[i] == 0xFD || P[i] == 0xFE); i++) {
+@@ -1064,14 +1098,7 @@
+         }
+     }
+ 
+-#ifdef NVT_FIX_D0
+-    if (Ctx->TimerRes) {
+-        ExSetTimerResolution(0, FALSE);
+-        Ctx->TimerRes = FALSE;
+-    }
+-#else
+-    ExSetTimerResolution(0, FALSE);
+-#endif
++    NvtTimerResOff(Ctx);
+     NvtLog("poll stop: reports %u, bad frames %u\r\n", Reports, BadFrames);
+ 
+ out:
+@@ -1204,12 +1231,18 @@
+ 
+     UNREFERENCED_PARAMETER(TargetState);
+     if (Ctx->Thread != NULL) {
++        InterlockedExchange(&gMmioOff, 1);   /* MMIO/SPI запрещены ДО паузы: поток допишет текущий байт и остановится */
++        NvtTimerResOff(Ctx);                 /* 1 мс снять уже здесь — даже если поток не успел припарковаться */
+         KeClearEvent(&Ctx->ParkedEvent);
+         KeClearEvent(&Ctx->ResumeEvent);
+         KeSetEvent(&Ctx->PauseEvent, IO_NO_INCREMENT, FALSE);
+         W.QuadPart = -10 * 1000 * 500;   /* до 500 мс: поток может быть посреди SPI-транзакции */
+         if (KeWaitForSingleObject(&Ctx->ParkedEvent, Executive, KernelMode, FALSE, &W) == STATUS_TIMEOUT) {
+-            NvtLog("d0: park timeout\r\n");
++            NvtLog("d0: park timeout, retry\r\n");
++            W.QuadPart = -10 * 1000 * 1500;   /* повторное ожидание: поток мог быть в SleepMs заливки/перезаливки */
++            if (KeWaitForSingleObject(&Ctx->ParkedEvent, Executive, KernelMode, FALSE, &W) == STATUS_TIMEOUT) {
++                NvtLog("d0: park timeout (hard); mmio flag keeps thread off hardware\r\n");
++            }
+         }
+     }
+     return STATUS_SUCCESS;
+@@ -1222,6 +1255,7 @@
+ 
+     UNREFERENCED_PARAMETER(PreviousState);
+     if (Ctx->Thread != NULL) {
++        InterlockedExchange(&gMmioOff, 0);   /* сначала разрешить MMIO, затем будить */
+         KeClearEvent(&Ctx->PauseEvent);
+         KeSetEvent(&Ctx->ResumeEvent, IO_NO_INCREMENT, FALSE);
+     }

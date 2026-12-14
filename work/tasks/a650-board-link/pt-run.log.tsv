@@ -1,0 +1,30 @@
+8	PASS missing and partial GX blocked before CB query
+9	PASS: client 3, shuffled CB3, ten query failures before open, wrong attached CB2 rejected and closed
+10	PASS: reject noncoherent range in each of six positions before binding
+11	PASS: reject wrong base, short/wide extent, create flags, selector, attach flags and absent context/attachment before allocation
+12	PASS: powered MMU1, reset gate, five bad/partial tables, six allocation and six partial bind rollbacks
+13	PASS: lease loss and GAHB off block detach, CX loss after unbind retains pages and retries flush only
+14	PASS: partial close retains final MDL and resumes at the first remaining range
+15	PASS PnP START rollback, grant, STOP/restart, surprise removal, deferred drain and storage reuse
+16	PASS lower input -> local grant v5 -> MMU1 -> six mappings, owner change refused, final drop outside lock
+17	PASS direct v5 takes precedence, raw input without nonblocking REMOVE rejected
+18	PASS: six MDLs, assigned log/HFI, missing flush ACK, ambiguous detach, close retry, no double unbind, clean drain
+19	PASS missing and partial GX blocked before CB query
+20	PASS v1 create/attach, 10 open failures, 6 reverse slot retries, retained/consumed detach and destroy, lost power after detach
+21	PASS PnP START rollback, grant, STOP/restart, surprise removal, deferred drain and storage reuse
+22	PASS lower input -> local grant v5 -> MMU1 -> six mappings, owner change refused, final drop outside lock
+23	PASS direct v5 takes precedence, raw input without nonblocking REMOVE rejected
+24	PASS missing and partial GX blocked before CB query
+25	PASS v1 three parents, four fixed and two assigned children, 30 opening faults, 18 retained/consumed release cases
+26	PASS PnP START rollback, grant, STOP/restart, surprise removal, deferred drain and storage reuse
+27	PASS lower input -> local grant v5 -> MMU1 -> six mappings, owner change refused, final drop outside lock
+28	PASS direct v5 takes precedence, raw input without nonblocking REMOVE rejected
+29	PASS missing and partial GX blocked before CB query
+30	PASS empty/shared attachment rejected before first parent reservation
+31	PASS 6 MDL/view refusals, 21 TLB faults including empty/shared table, no early free or repeated unbind
+32	PASS STOP blocks stale acquire, pin and map, preserves six unmaps and closes in-flight admission
+33	PASS grant v5, v4 rejected, changed DDR/config owner retains six MDLs without hardware callbacks
+34	PASS live table prevents GX, MMU1 and CX/config off
+35	PASS PnP START rollback, grant, STOP/restart, surprise removal, deferred drain and storage reuse
+36	PASS lower input -> local grant v5 -> MMU1 -> six mappings, owner change refused, final drop outside lock
+37	PASS direct v5 takes precedence, raw input without nonblocking REMOVE rejected

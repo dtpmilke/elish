@@ -1,0 +1,1 @@
+Get-WinEvent -Path work\Application_boot_test.evtx | Where-Object { $_.TimeCreated.Date -eq (Get-Date "2026-11-20").Date } | Select-Object TimeCreated, ProviderName, Id, LevelDisplayName, Message | Format-Table -Wrap

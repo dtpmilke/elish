@@ -1,0 +1,37 @@
+--- p1/src/dsp.h	2026-11-02 23:15:06.000000000 +0400
++++ p2/src/dsp.h	2026-11-05 15:13:56.119671700 +0400
+@@ -466,7 +466,15 @@
+         st = DSP_ERR(DSP_S_CAL); goto out;
+     }
+ 
+-    /* E: MPU → скорости → CORE_EN [K81 wm_adsp_event POST_PMU] */
++    /* E: входы DSP включаются ДО запуска ядра — порядок DAPM K81: ASPRX (AIF_IN, SP_ENABLES
++     * биты 16/17) и VMON/IMON/... (ADC, PWR_CTRL2_DSP_MONITORS) раньше "DSP1" (OUT_DRV,
++     * POST_PMU = wm_adsp_event) [K81:1914-1925, 2021-2035] */
++    if (!AmpUpd(c, t, CS35L41_SP_ENABLES, CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN,
++                CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN) ||
++        !AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_PWR_CTRL2_DSP_MONITORS, CS35L41_PWR_CTRL2_DSP_MONITORS)) {
++        st = DSP_ERR(DSP_S_PATH); goto out;
++    }
++    /* MPU → скорости → CORE_EN [K81 wm_adsp_event POST_PMU] */
+     if (!WRSEQ(cs35l41_halo_mpu_cfg) || !UPDSEQ(cs35l41_halo_rates)) { st = DSP_ERR(DSP_S_CORE); goto out; }
+     UsDelay(CS35L41_HALO_RATE_SETTLE_US);
+     if (!UPDSEQ(cs35l41_halo_start)) { st = DSP_ERR(DSP_S_CORE); goto out; }
+@@ -476,14 +484,11 @@
+     /* F */
+     if (!DspPath(c, t, i)) { st = DSP_ERR(DSP_S_PATH); goto out; }
+ 
+-    /* G: как DAPM K81: ADC-мониторы и ASPRX (виджеты adc/aif) включаются раньше "DSP1" (out_drv,
+-     * POST_PMU = CORE_EN + mailbox), а AMP_EN / GLOBAL_EN ("Main AMP") — после.
++    /* G: Class-H (PWR_CTRL3) остаётся здесь (порядок не меняли); AMP_EN / GLOBAL_EN ("Main AMP") —
++     * в H, после mailbox [K81 main_amp_event POST_PMU].
+      * RDY_FOR_REINIT → REINIT, иначе RESUME [K81 cs35l41_dsp_load_ev]. Если ACK нет до GLOBAL_EN —
+      * повторяем после PUP_DONE (цифра всё ещё MUTE, так что это безопасно). */
+-    if (!AmpUpd(c, t, CS35L41_SP_ENABLES, CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN,
+-                CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN) ||
+-        !AmpUpd(c, t, CS35L41_PWR_CTRL3, CS35L41_CLASSH_EN, CS35L41_CLASSH_EN) ||
+-        !AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_PWR_CTRL2_DSP_MONITORS, CS35L41_PWR_CTRL2_DSP_MONITORS)) {
++    if (!AmpUpd(c, t, CS35L41_PWR_CTRL3, CS35L41_CLASSH_EN, CS35L41_CLASSH_EN)) {
+         st = DSP_ERR(DSP_S_PATH); goto out;
+     }
+     AmpRd(c, t, CS35L41_CSPL_MBOX_STS, &pre);

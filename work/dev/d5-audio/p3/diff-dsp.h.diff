@@ -1,0 +1,301 @@
+--- p2/src/dsp.h	2026-11-05 15:13:56.119671700 +0400
++++ p3/src/dsp.h	2026-11-05 18:55:42.042289600 +0400
+@@ -6,12 +6,13 @@
+  *   A  reset, OTP boot, errata B2, OTP trim, статика, IRQ-маска, ASP, PLL от SCLK — как этап 1;
+  *   B  ядро стоит: wmfw-блоки (5×XM, YM, PM), затем bin-блоки (YM packed, YM unpacked) чанками;
+  *   C  проверка: ID-заголовок XM (11 слов), контрольное слово YM, полная сверка XM/YM unpacked24;
+- *   D  калибровка CAL_R / CAL_STATUS = 1 / CAL_CHECKSUM = R + 1 (ядро ещё стоит), чтение обратно;
+- *   E  MPU, скорости RX/TX, CORE_EN;
++ *   D  калибровка CAL_AMBIENT = 23 / CAL_R / CAL_STATUS = 1 / CAL_CHECKSUM = R + 1 (ядро ещё стоит);
++ *   E  MPU, скорости RX/TX, CORE_EN; ожидание HALO_STATE == RUN (2), опрос ~1 мс, таймаут 15 с;
+  *   F  маршрут DSP (DAC ← DSPTX1, DSP RX1/2 ← ASPRX1/2), AMP_GAIN, цифра = MUTE, буст;
+- *   G  mailbox RESUME (или REINIT) — ACK от прошивки = ядро живое;
++ *   G  DspLife=1: mailbox PAUSE — прошивка после загрузки стоит в PAUSE [HDA init_dsp :959];
++ *      DspLife=0 (p2): mailbox RESUME (или REINIT) — ACK от прошивки = ядро живое;
+  *   H  питание с мониторами VMON/IMON/VPMON/VBSTMON/TEMPMON (PWR_CTRL2 = 0x3721), GLOBAL_EN, PUP_DONE;
+- *   I  (после всех усилителей) heartbeat растёт, CSPL_STATE ≠ ERROR, MPU VIO = 0, MBOX = RUNNING.
++ *   I  (после всех усилителей) CSPL_STATE ≠ ERROR, MPU VIO = 0, MBOX = PAUSED (DspLife=1) / RUNNING.
+  * Только после I усилитель получает режим ELW_AM_DSP и громкость из ползунка; до этого цифра = MUTE.
+  *
+  * Отказ на любом шаге: твитер (H) — выключен и остаётся выключенным (без DSP-кроссовера ему нельзя
+@@ -19,9 +20,15 @@
+  * Во время работы (монитор в VolWorker): heartbeat встал / CSPL_STATE = ERROR / MPU VIO →
+  * твитер выключается, вуфер глушится (ELW_AM_MUTED). Всё — в Device Parameters (Dsp*).
+  *
++ * Жизненный цикл потока (DspLife=1, «как cs35l41_hda»; audio-from-kernel.report.md §4): после I
++ * прошивка в PAUSE, цифра = MUTE. На фронте старта потока Worker зовёт DspPlayStart (маршрут +
++ * SP_ENABLES RX1/2 + VMON/IMON + RESUME/REINIT + AMP_EN; уровни — только ApplyVolumes), на фронте
++ * стопа — DspPlayStop (mute, AMP_EN=0, PAUSE, VMON/IMON=0, release ошибок защиты). DspLife=0 —
++ * без фронтов, RESUME один раз на загрузке (поведение p2, откат без замены драйвера).
++ *
+  * Ядро между потоками не останавливается (как DSP1 Preload Switch = 1 в Android): усилители и DSP
+- * работают всё время работы драйвера, по TDM идёт тишина. PAUSE/CTRL_OVRRIDE/остановка ядра — только
+- * при выгрузке (AmpsDown).
++ * работают всё время работы драйвера, по TDM идёт тишина. Остановка ядра (DspCoreStop) — только
++ * при выгрузке (AmpsDown) и в DspFallback/DspAmpDown.
+  */
+ #include "dspcore.h"
+ #include "fwblob.h"
+@@ -42,13 +49,13 @@
+ #define DSP_S_CAL          0x40u   /* запись/чтение CAL_*                                */
+ #define DSP_S_CORE         0x50u   /* MPU / скорости / CORE_EN                           */
+ #define DSP_S_PATH         0x60u   /* маршрут / уровни                                   */
+-#define DSP_S_MBOX_ACK     0x70u   /* нет ACK на RESUME/REINIT                           */
+-#define DSP_S_MBOX_STS     0x71u   /* статус после команды не RUNNING                    */
++#define DSP_S_MBOX_ACK     0x70u   /* нет ACK на команду mailbox                         */
++#define DSP_S_MBOX_STS     0x71u   /* статус после команды не тот (DspLife: PAUSE→PAUSED) */
+ #define DSP_S_PUP          0x78u   /* I2C при включении / нет PUP_DONE                   */
+ #define DSP_S_HB           0x80u   /* heartbeat не растёт                                */
+ #define DSP_S_CSPL         0x81u   /* CSPL_STATE = ERROR                                 */
+ #define DSP_S_MPU          0x82u   /* MPU VIO ≠ 0                                        */
+-#define DSP_S_STS          0x83u   /* MBOX_2 ≠ RUNNING после запуска                     */
++#define DSP_S_STS          0x83u   /* MBOX_2 ≠ PAUSED (DspLife=1) / RUNNING после запуска */
+ #define DSP_S_NOTRY        0xFFu   /* не пробовали: глобальная ошибка (DspFwCheck)       */
+ 
+ /* причины DspFault<PFX> (монитор во время работы), битами */
+@@ -57,6 +64,17 @@
+ #define DSP_F_MPU     4u
+ #define DSP_F_IO      8u
+ 
++/* HALO_STATE: RUN = 2 — по Android-дампам (brl_play/brl_rawplay/tll_play = 2, brl_idle = 0);
++ * в дереве v6.6 нет cs35l41_hda.h с HALO_STATE_CODE_RUN — считаем 2, контроль HaloState в логе */
++#define ELW_HALO_STATE_RUN          2u
++#define CS35L41_HALO_BOOT_POLL_US   1000u    /* опрос HALO_STATE, как [HDA] ~1 мс            */
++#define ELW_HALO_BOOT_TIMEOUT_MS    15000u   /* таймаут ожидания RUN, как [HDA] 15 с         */
++/* release ошибок защиты [HDA cs35l41_error_release :522: PROTECT_REL_ERR_IGN 0 → mask → 0];
++ * накопителя irq_errors у нас нет — крутим все биты RLS (mask = 0x7E) */
++#define CS35L41_PROTECT_REL_ALL     (CS35L41_AMP_SHORT_ERR_RLS | CS35L41_BST_SHORT_ERR_RLS | \
++                                     CS35L41_BST_OVP_ERR_RLS | CS35L41_BST_UVP_ERR_RLS | \
++                                     CS35L41_TEMP_WARN_ERR_RLS | CS35L41_TEMP_ERR_RLS)
++
+ static const ULONG DspMuteReg = CS35L41_DIG_VOL_MUTE_REG(CS35L41_AMP_SFT_RAMP_4MS);
+ 
+ /* ---------- burst I2C (буфер c->Burst, NonPaged, в контексте платформы) ---------- */
+@@ -228,6 +246,9 @@
+     c->DspMonMs  = RegGet(c, L"DspMonMs", 2000);
+     if (c->DspMonMs && c->DspMonMs < 500) c->DspMonMs = 500;
+     c->DspHbGate = RegGet(c, L"DspHbGate", 1);
++    /* жизненный цикл DSP «как cs35l41_hda»: 1 — PAUSE после загрузки + фронты потока (DspPlayStart/
++     * DspPlayStop), 0 — поведение p2 (RESUME один раз на загрузке) для отката без замены драйвера */
++    c->DspLife = RegGet(c, L"DspLife", 1) ? 1 : 0;
+     /* этап 3б: пробы для локализации «DSP работает, звука нет» (DESIGN.md §9.6) */
+     c->DspDacSrc = RegGet(c, L"DspDacSrc", ELW_DAC_DSPTX1);
+     if (c->DspDacSrc > ELW_DAC_DSPTX2) c->DspDacSrc = ELW_DAC_DSPTX1;
+@@ -388,7 +409,7 @@
+         if (!AmpUpd(c, t, CS35L41_SP_RATE_CTRL, CS35L41_SP_RATE_MASK, CS35L41_SP_RATE_12288K)) return FALSE;
+     }
+     /* проба DspAspTx = 1: как Android «ASPTX Ref = Ref» — ASPTX1 ← DSPTX1 в свой слот (только у
+-     * усилителей с android_tx_ref; включение бита TX1 — в DspAmpUp после power_up_pre) */
++     * усилителей с android_tx_ref; включение бита TX1 — в DspFwLoad после power_up_pre) */
+     if (c->DspAspTx && elish_amps[i].android_tx_ref) {
+         if (!AmpUpd(c, t, CS35L41_ASP_TX1_SRC, CS35L41_SRC_MASK, CS35L41_INPUT_DSP_TX1) ||
+             !AmpUpd(c, t, CS35L41_SP_FRAME_TX_SLOT, 0x3Fu, elish_amps[i].android_tx_slot)) return FALSE;
+@@ -417,8 +438,10 @@
+     UPDSEQ(cs35l41_halo_stop);
+ }
+ 
+-/* A–H для усилителя i. 0 = DSP запущен и усилитель включён (режим ещё не DSP: ждёт шага I). */
+-static ULONG DspAmpUp(PELISH_PLAT c, ULONG i)
++/* A–H для усилителя i — загрузка прошивки (DspFwLoad): DspLife=1 финализируется в PAUSE,
++ * RESUME/REINIT — в DspPlayStart на фронте потока. 0 = DSP запущен и усилитель включён
++ * (режим ещё не DSP: ждёт шага I). */
++static ULONG DspFwLoad(PELISH_PLAT c, ULONG i)
+ {
+     WDFIOTARGET t = AmpOpen(c, i);
+     DSP_IO io;
+@@ -448,8 +471,10 @@
+     r = DspVerify(c, t, i, c->Bin);
+     if (r) { st = DSP_ERR(r); goto out; }
+ 
+-    /* D: калибровка при остановленном ядре */
+-    if (!AmpWr(c, t, ELISH_CTL_CAL_R, cal) ||
++    /* D: калибровка при остановленном ядре [HDA apply_calibration :361-391: AMBIENT, R, STATUS,
++     * CHECKSUM = R + 1; CAL_AMBIENT = 23 — значение в образе wmfw, как пишет Linux из EFI] */
++    if (!AmpWr(c, t, ELISH_CTL_CAL_AMBIENT, 23u) ||
++        !AmpWr(c, t, ELISH_CTL_CAL_R, cal) ||
+         !AmpWr(c, t, ELISH_CTL_CAL_STATUS, CS35L41_CAL_STATUS_OK) ||
+         !AmpWr(c, t, ELISH_CTL_CAL_CHECKSUM, CS35L41_CAL_CHECKSUM(cal, CS35L41_CAL_STATUS_OK))) {
+         st = DSP_ERR(DSP_S_CAL); goto out;
+@@ -481,21 +506,44 @@
+     core = TRUE;
+     UsDelay(5000);
+ 
++    /* новое [HDA smart_amp :947-953]: дождаться HALO_STATE == RUN (2), опрос ~1 мс, таймаут 15 с.
++     * RUN = 2 — по Android-дампам (brl_play/brl_rawplay/tll_play = 2, brl_idle = 0); в дереве
++     * v6.6 нет cs35l41_hda.h с HALO_STATE_CODE_RUN. DspLife=0: одно чтение (только лог, как p2).
++     * Таймаут не вешает: лог HaloPolls/HaloState и продолжение — ворота всё равно DspFinalCheck. */
++    {
++        LARGE_INTEGER ht = KeQueryPerformanceCounter(NULL);
++        v = 0xFFFFFFFF;
++        for (k = 0; ; k++) {
++            if (AmpRd(c, t, ELISH_CTL_HALO_STATE, &v) && (v & 0xFFFFFF) == ELW_HALO_STATE_RUN) break;
++            if (!c->DspLife || MsSince(c, ht.QuadPart) >= ELW_HALO_BOOT_TIMEOUT_MS) break;
++            UsDelay(CS35L41_HALO_BOOT_POLL_US);
++        }
++        DspRes(c, i, L"HaloPolls", k);
++        DspRes(c, i, L"HaloState", v);
++    }
++
+     /* F */
+     if (!DspPath(c, t, i)) { st = DSP_ERR(DSP_S_PATH); goto out; }
+ 
+     /* G: Class-H (PWR_CTRL3) остаётся здесь (порядок не меняли); AMP_EN / GLOBAL_EN ("Main AMP") —
+      * в H, после mailbox [K81 main_amp_event POST_PMU].
+-     * RDY_FOR_REINIT → REINIT, иначе RESUME [K81 cs35l41_dsp_load_ev]. Если ACK нет до GLOBAL_EN —
+-     * повторяем после PUP_DONE (цифра всё ещё MUTE, так что это безопасно). */
++     * DspLife=1: mailbox PAUSE — прошивка после загрузки стоит в PAUSE [HDA init_dsp :959],
++     * RESUME/REINIT переехали в DspPlayStart (фронт потока). DspLife=0: как p2 — RDY_FOR_REINIT →
++     * REINIT, иначе RESUME [K81 cs35l41_dsp_load_ev]; если ACK нет до GLOBAL_EN — повтор после
++     * PUP_DONE (цифра всё ещё MUTE, так что это безопасно). */
+     if (!AmpUpd(c, t, CS35L41_PWR_CTRL3, CS35L41_CLASSH_EN, CS35L41_CLASSH_EN)) {
+         st = DSP_ERR(DSP_S_PATH); goto out;
+     }
+-    AmpRd(c, t, CS35L41_CSPL_MBOX_STS, &pre);
+-    DspRes(c, i, L"MboxPre", pre);
+-    mb = DspMbox(c, t, pre == CS35L41_MBOX_STS_RDY_FOR_REINIT ? CS35L41_MBOX_CMD_REINIT : CS35L41_MBOX_CMD_RESUME, &sts);
+-    DspRes(c, i, L"Mbox", sts);
+-    DspRes(c, i, L"MboxEarly", mb);            /* 0 = ACK до GLOBAL_EN (как K81) */
++    if (c->DspLife) {
++        mb = DspMbox(c, t, CS35L41_MBOX_CMD_PAUSE, &sts);
++        DspRes(c, i, L"Mbox", sts);            /* ожидание DspFinalCheck: PAUSED (1) */
++    } else {
++        AmpRd(c, t, CS35L41_CSPL_MBOX_STS, &pre);
++        DspRes(c, i, L"MboxPre", pre);
++        mb = DspMbox(c, t, pre == CS35L41_MBOX_STS_RDY_FOR_REINIT ? CS35L41_MBOX_CMD_REINIT : CS35L41_MBOX_CMD_RESUME, &sts);
++        DspRes(c, i, L"Mbox", sts);
++        DspRes(c, i, L"MboxEarly", mb);        /* 0 = ACK до GLOBAL_EN (как K81) */
++    }
+ 
+     /* H: питание с мониторами, GLOBAL_EN, PUP_DONE (как этап 1) */
+     AmpDump(c, t, i, L"Pre");
+@@ -515,7 +563,7 @@
+     AmpRes(c, i, L"PupPolls", k);
+     if (k == CS35L41_PUP_PDN_POLL_TRIES) { st = DSP_ERR(DSP_S_PUP); goto out; }
+     AmpWr(c, t, CS35L41_IRQ1_STATUS1, CS35L41_PUP_DONE);
+-    if (mb) {
++    if (mb && !c->DspLife) {           /* DspLife=1: повтора RESUME нет — он per-stream */
+         AmpRd(c, t, CS35L41_CSPL_MBOX_STS, &pre);
+         r = DspMbox(c, t, pre == CS35L41_MBOX_STS_RDY_FOR_REINIT ? CS35L41_MBOX_CMD_REINIT : CS35L41_MBOX_CMD_RESUME, &sts);
+         DspRes(c, i, L"MboxLate", r);          /* повтор после PUP_DONE */
+@@ -536,6 +584,62 @@
+     return st;
+ }
+ 
++/* ---------- жизненный цикл потока (DspLife=1) [HDA play_start :536 / pause_done :596] ---------- */
++/* Старт потока: маршрут DSP + ASPRX1/2 + VMON/IMON + RESUME (REINIT при RDY_FOR_REINIT) + AMP_EN.
++ * Уровни не трогаем: цифра остаётся MUTE из DspPath, реальную громкость пишет ApplyVolumes. */
++static VOID DspPlayStart(PELISH_PLAT c, ULONG i)
++{
++    WDFIOTARGET t = AmpOpen(c, i);
++    ULONG pre = 0, sts = 0, mb;
++    if (!t) { DspRes(c, i, L"PlayIo", 1); return; }
++    c->AmpVolCur[i] = DspMuteReg;      /* DspPath ставит MUTE: ApplyVolumes после нас перепишет */
++    if (!DspPath(c, t, i) ||           /* DAC=0x32, RX1/2=ASPRX1/2, RX3=VMON, RX4=IMON, слоты */
++        !AmpUpd(c, t, CS35L41_SP_ENABLES, CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN,
++                CS35L41_ASP_RX1_EN | CS35L41_ASP_RX2_EN) ||
++        !AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_VMON_EN | CS35L41_IMON_EN,
++                CS35L41_VMON_EN | CS35L41_IMON_EN)) {          /* [HDA :553-555] */
++        DspRes(c, i, L"PlayPath", 1);
++        goto out;
++    }
++    AmpRd(c, t, CS35L41_CSPL_MBOX_STS, &pre);
++    DspRes(c, i, L"MboxPre", pre);
++    mb = DspMbox(c, t, pre == CS35L41_MBOX_STS_RDY_FOR_REINIT ? CS35L41_MBOX_CMD_REINIT
++                                                             : CS35L41_MBOX_CMD_RESUME, &sts);
++    DspRes(c, i, L"Mbox", sts);
++    DspRes(c, i, L"MboxRun", sts);     /* [4E] на старте потока: 0 = RUNNING */
++    DspRes(c, i, L"MboxRc", mb);       /* 0 = ACK; 0x70 = нет ACK; 0x71 = не тот статус */
++    AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_AMP_EN, CS35L41_AMP_EN);   /* [HDA :559] */
++    c->DspPlayStarts[i]++;
++    DspRes(c, i, L"PlayStarts", c->DspPlayStarts[i]);
++out:
++    WdfIoTargetClose(t);
++    WdfObjectDelete(t);
++}
++
++/* Стоп потока [HDA pause_done :596-613]: mute, AMP_EN=0, PAUSE, VMON/IMON=0, release ошибок. */
++static VOID DspPlayStop(PELISH_PLAT c, ULONG i)
++{
++    WDFIOTARGET t = AmpOpen(c, i);
++    ULONG sts = 0, mb;
++    if (!t) { DspRes(c, i, L"PlayIo", 2); return; }
++    AmpUpd(c, t, CS35L41_AMP_DIG_VOL_CTRL, CS35L41_AMP_PCM_VOL_MASK | CS35L41_AMP_SFT_RAMP_MASK, DspMuteReg);
++    c->AmpVolCur[i] = DspMuteReg;
++    AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_AMP_EN, 0);               /* [HDA :605] */
++    mb = DspMbox(c, t, CS35L41_MBOX_CMD_PAUSE, &sts);                 /* [HDA :607] */
++    DspRes(c, i, L"Mbox", sts);
++    DspRes(c, i, L"MboxRun", sts);     /* [4E] на стопе потока: 1 = PAUSED */
++    DspRes(c, i, L"MboxRc", mb);
++    AmpUpd(c, t, CS35L41_PWR_CTRL2, CS35L41_VMON_EN | CS35L41_IMON_EN, 0);   /* [HDA :608-610] */
++    /* release ошибок защиты [HDA error_release :522-527: PROTECT_REL_ERR_IGN 0 → mask → 0] */
++    AmpWr(c, t, CS35L41_PROTECT_REL_ERR_IGN, 0);
++    AmpWr(c, t, CS35L41_PROTECT_REL_ERR_IGN, CS35L41_PROTECT_REL_ALL);
++    AmpWr(c, t, CS35L41_PROTECT_REL_ERR_IGN, 0);
++    c->DspPlayStops[i]++;
++    DspRes(c, i, L"PlayStops", c->DspPlayStops[i]);
++    WdfIoTargetClose(t);
++    WdfObjectDelete(t);
++}
++
+ /* выключение усилителя в DSP-режиме: PAUSE → power-down этапа 1 → CTRL_OVRRIDE → стоп ядра */
+ static VOID DspAmpDown(PELISH_PLAT c, ULONG i)
+ {
+@@ -569,7 +673,8 @@
+     }
+ }
+ 
+-/* Шаг I для всех запущенных: через ≥ 300 мс heartbeat должен измениться, CSPL не в ошибке */
++/* Шаг I для всех запущенных: CSPL не в ошибке, MPU VIO = 0; DspLife=1 — MBOX = PAUSED (heartbeat
++ * при PAUSE может стоять — его рост проверяет монитор на потоке), DspLife=0 — HB растёт, MBOX = RUNNING */
+ static VOID DspFinalCheck(PELISH_PLAT c, ULONG pending)
+ {
+     ULONG i, hb, cs, ce, mx, my, mp, mb, sel, sst;
+@@ -600,10 +705,17 @@
+         DspRes(c, i, L"MboxRun", mb);
+         DspRes(c, i, L"CalSelected", sel);
+         DspRes(c, i, L"CalSetStatus", sst);
+-        if (c->DspHbGate && (hb == c->DspHb[i] || hb == 0xFFFFFFFF)) st = DSP_ERR(DSP_S_HB);
+-        else if ((cs & 0xFFFFFF) == CS35L41_CSPL_ST_ERROR || cs == 0xFFFFFFFF) st = DSP_ERR(DSP_S_CSPL);
+-        else if (mx || my || mp) st = DSP_ERR(DSP_S_MPU);
+-        else if (mb != CS35L41_MBOX_STS_RUNNING) st = DSP_ERR(DSP_S_STS);
++        if (c->DspLife) {
++            /* ядро живое подтверждает ACK PAUSE и статус PAUSED [4E]; HB — в мониторе на потоке */
++            if ((cs & 0xFFFFFF) == CS35L41_CSPL_ST_ERROR || cs == 0xFFFFFFFF) st = DSP_ERR(DSP_S_CSPL);
++            else if (mx || my || mp) st = DSP_ERR(DSP_S_MPU);
++            else if (mb != CS35L41_MBOX_STS_PAUSED) st = DSP_ERR(DSP_S_STS);
++        } else {
++            if (c->DspHbGate && (hb == c->DspHb[i] || hb == 0xFFFFFFFF)) st = DSP_ERR(DSP_S_HB);
++            else if ((cs & 0xFFFFFF) == CS35L41_CSPL_ST_ERROR || cs == 0xFFFFFFFF) st = DSP_ERR(DSP_S_CSPL);
++            else if (mx || my || mp) st = DSP_ERR(DSP_S_MPU);
++            else if (mb != CS35L41_MBOX_STS_RUNNING) st = DSP_ERR(DSP_S_STS);
++        }
+         DspRes(c, i, L"Result", st);
+         if (st) { DspFallback(c, i); continue; }
+         c->DspHb[i] = hb;
+@@ -648,7 +760,7 @@
+         }
+         if (r) { DspRes(c, i, L"Result", DSP_ERR(DSP_S_NOTRY)); DspFallback(c, i); }
+         else {
+-            ULONG st = DspAmpUp(c, i);
++            ULONG st = DspFwLoad(c, i);
+             DspRes(c, i, L"Result", st);
+             if (st) DspFallback(c, i);
+             else pending |= 1u << i;
+@@ -753,8 +865,15 @@
+             if (!io) { if (++c->DspIoFail[i] >= 3) fault |= DSP_F_IO; }
+             else {
+                 c->DspIoFail[i] = 0;
+-                if (v[DSPMON_HB] == c->DspHb[i]) { if (++c->DspHbStall[i] >= 2) fault |= DSP_F_HB; }
+-                else c->DspHbStall[i] = 0;
++                /* HB — только при активном фронте потока: при PAUSE (DspLife=1, поток стоит)
++                 * heartbeat может стоять — это не отказ [4E «на стопе Fault не растёт»] */
++                if (v[DSPMON_HB] == c->DspHb[i]) {
++                    if (!c->DspLife || c->DspPlayOn) {
++                        if (++c->DspHbStall[i] >= 2) fault |= DSP_F_HB;
++                    } else {
++                        c->DspHbStall[i] = 0;
++                    }
++                } else c->DspHbStall[i] = 0;
+                 c->DspHb[i] = v[DSPMON_HB];
+                 if ((v[DSPMON_CS] & 0xFFFFFF) == CS35L41_CSPL_ST_ERROR) fault |= DSP_F_CSPL;
+                 if (v[DSPMON_MPU] | v[DSPMON_MPU + 1] | v[DSPMON_MPU + 2]) fault |= DSP_F_MPU;

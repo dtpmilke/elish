@@ -1,0 +1,1 @@
+Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'cmd|conhost|ElishBrightness|powershell|OpenConsole|WindowsTerminal' } | Select-Object ProcessId, ParentProcessId, Name, CommandLine | Format-List

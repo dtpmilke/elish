@@ -1,0 +1,110 @@
+8	PASS: A6xx profile and ring tests
+17	PASS: mock PnP failure, rollback, stop/restart and removal
+23	PASS: DriverEntry fills the mocked KMDOD table and propagates registration failure
+25	PASS: failed StartDevice leaves zero outputs and rolls back partial acquisition
+26	PASS: mock source/child, display caps, D0/D3 and present gating prior to commit
+27	PASS: stop is idempotent, restart works, remove releases one allocation and the display exactly once
+39	PASS: native framebuffer StartDevice=0x00000000 sources=1 targets=1
+40	PASS: fixed 1600x2560 monitor/source/target, pivot preservation, pinned CommitVidPn and visibility
+41	PASS: native PresentDisplayOnly=0x00000000 verified 1600x2560 pixels and unchanged row padding
+45	PASS: native invalid modes, overlap, POST release, D3 and mapping teardown
+46	PASS: POST diagnostics record acquisition, failures, framebuffer mapping and release
+64	PASS: verified A650 GMU fixture yields 7 bounded payloads and 9 reservations
+65	PASS: elish CMD DB, 40 AUX faults, 160 A003 mutations, two endpoints, six wait masks
+66	PASS: MMU1 GPU identity accepted, truncated and MMU0 instance rejected
+67	PASS: WDDMDEVICECAPS before StartDevice; no unimplemented driver caps
+70	PASS: WDDM 2.9 minimum and short table rejected before callbacks
+72	PASS: mock WDDM render table and StartDevice=0x00000000 with zero outputs, native provider gated
+73	PASS: MDL remap, overlap/range checks, exact type-7 IB and protected in-flight mapping
+74	PASS: mock triangle 32x32, 231 drawn pixels, submission fence 41
+75	PASS: same VA, foreign and retired handles rejected, IB and map lifetime, fresh context accepted
+76	PASS: two live adapter queues at same VA, different pages, cross-submit rejected both ways, peer survived removal
+77	PASS: unmap passes dummy page and failed quiesce can be retried before freeing the adapter
+78	PASS: CP raw GSI 0x14c resolves only via the paired translated IRQ; missing, duplicate and MSI rejected
+79	PASS: GPU0 PDO allocated/translated 14 rows, GSI 0x14c -> synthetic vector 0x95; rejects invalid property
+80	PASS: full SSD3 translated shape selects only a GFX candidate; reordered, incomplete and duplicate resources rejected
+81	PASS: A650 upload writes all seven payloads to MMIO/ICACHE fixtures, rejects short ICACHE before any write
+82	PASS: uncached GPU/GMU mappings release in reverse order and retain ownership on cleanup failure
+84	PASS: GMU rejects 7 overlapping, missing, misaligned or overflowing CPU views before zeroing
+85	PASS: GMU 18 map, 3 sync, 18 unmap failures; reverse ownership retained across Stop and restart blocked
+86	PASS: 144 KiB ICACHE, two payloads and zero reserve, gap and altered reservation refused
+87	PASS GMU log: 16 KiB, both overlap directions, upper bound, zero tail, encoded VA 60005003
+88	PASS: GMU domain publishes six synchronized regions, unwinds in reverse and retries retained mappings
+89	PASS: GMU rejects the wrong stream/context bank and retains DMA mappings until reset is confirmed
+90	PASS: CM3 boot validates GMU IOVA, holds reset on upload failure and programs HFI/log before release
+91	PASS: HFI table geometry, bounded command padding and wrapped ACK, no doorbell on full queue
+92	PASS: SQE payload strips the container word, clears mapped padding and programs both base registers with CP halted
+104	PASS: both PEP classes, 0/1/2 links, null and error, lists freed, SMMU result preserved
+105	PASS: translated GPU/GMU windows checked, old/short/duplicate ranges rejected, native hardware still gated
+106	PASS: Dxgkrnl DMA allocation -> CPU mapping + ADL addresses; failure rollback and release
+107	PASS: GMU bind before reset, map only in reset, no retirement with live MDLs or reuse of stale ops
+108	PASS: WDK mapper, explicit VA rejection, reset loss, flush retry without repeated unmap
+109	PASS: FWT4B 6 real packets and ACKs, 4 invalid plans, 24 per-stage failures, rollback and retry
+110	PASS: malformed GMU firmware stops before the power callback
+112	PASS: GX power/clock off, unreadable status, missing/lost hold block all GPU writes; ready at deadline
+113	PASS: GMU busy despite RPTR==WPTR, dropped and unreadable WPTR status block startup
+114	PASS: CP fault inside dropped-WPTR retry delay prevents a second user doorbell
+115	PASS: deferred fence blocked on unreadable status, CP fault wins, close drops deferred state
+116	PASS: all-ones IRQ read does not claim, clear, fault or retire; next valid timestamp retires
+117	PASS: IRQ mask missing, lost at publish, partial or unreadable blocks WPTR; mask loss after drop retains pending DMA
+118	PASS: 7 GX losses at submit, publication, WPTR retry or deferred IRQ retain DMA until quiescence
+119	PASS: retry after SQE stop failure checks GX even when interrupts already masked
+121	PASS: idle CP error fails poll; CP fault during RPTR catch-up blocks publication
+122	PASS: CM3 100 ms, HFI queue 10 ms, START ACK 1000 ms; stale/malformed/NACK and rollback
+123	PASS: ZAP load and authentication failures preserve the CP ring and unwind the platform stages
+124	PASS: CP ME_INIT and authenticated secure exit packets drain in order or roll back on timeout
+125	PASS: synthetic provider diamond, 3 ambiguous completions quarantined without retry
+126	PASS: PnP query v7 pending success/error, timeout, IRP allocation, bad header, PDO, profile and rundown
+127	PASS: WDDM 12 power descriptors, 22 invalid profiles, PMCL identities and F0/F1/F2
+128	PASS: APSS topology, separate LLCC/EBI, missing/duplicate/display rows and stale ACKed vector refused
+143	PASS: missing SQE refused, stale port blocked, new firmware owner acquired
+144	PASS: real resource path -> claim/retry -> DDR -> GPU/GMU -> HFI queue and fence -> release
+168	PASS: native HFI ACK model, ZAP denied, halt denied, SQE retry pins DMA, two CP packets and filtered IRQ
+200	PASS: WDDM v6 rejects five invalid plans before doorbell, six HFI ACKs, GX retry, CP, IRQ, drain
+201	PASS: MMU1 provider, HAL exclusion, wrong PDO/SID/bank, denial before APSS, retry and 12 releases
+549	PASS: 84 DDR/CX-AHB-CX failures, six before physical DMA allocation, then bind, CM3, HFI and final ACK before ZAP
+554	PASS: sustained CX loss blocks reset and retains four mappings through Stop until bus recovery
+565	PASS: F0-F1-F0, stale same-peak DDR receipt rejected before DMA, fresh retry reaches six HFI ACKs and CP
+566	PASS: shared DDR service WDDM, busy, ambiguous send, stale key, wrong peak, late ACK, no direct APSS
+574	PASS: WDDM shared DDR + HAL GMU, stale ACK blocks DMA, six HFI ACKs, CP, flush retry without double unmap or direct APSS
+579	PASS: late MMU1/DDR publisher after AddDevice, malformed profile rejected, StartDevice rebound once
+580	PASS: deferred APSS completion ignores stale GPU notice on reused USB slot
+584	PASS: linked WDDM IB, WPTR +9, simulated fence 1 -> IRQ -> DPC -> Windows fence 43 -> unmap
+585	PASS: single platform connect, DDR bridge -> MMU1 -> DMA -> HFI -> CP IRQ, no second GPU owner
+586	PASS: StopDevice retries IRQ readback through shared DDR owner, power retained, no second clear
+587	PASS: WDDM -> shared owner -> RPMh, USB interleaving, 4 GPU receipts / 5 aggregate requests, peer MC0 SH0 ACV preserved
+588	PASS: v7 owner -> MMU1 identity -> APSS pin -> DDR ACK -> DMA -> 6 GMU maps -> HFI -> drain, foreign vote refused
+590	PASS: late GPU ACK, busy/contended peer transaction, retire GPU keeps USB/CPU/PCIe and split APSS demands
+591	PASS: late DDR ACK via owner and driver, peer update, no DMA or duplicate RPMh trigger
+599	PASS: board partial MMIO open pins DDR/DMA and power until unmap retry
+600	PASS: powered GPU DMA, 3 allocation failures, absent token/ring, partial bind and unbind retry
+625	PASS: E190 MMU1 CX/AHB/CX before and after GX, missing sampler and 24 faults, no DDR/DMA
+641	PASS: WDDM power 12 acquire failures and 3 partial rollback retries
+644	PASS: WDDM ACV arrives on DDR sample 200, one RPMh trigger, physical DMA only after full ACK
+645	PASS: CX/MMU1/GX -> DDR ACK -> ADL 0x390000000 -> GPU VA 0x220000000 -> GMU/HFI -> SQE/CP
+646	PASS: WDDM board -> DDR -> DMA -> MMIO -> WDK GMU mappings -> CP -> full drain
+647	PASS: DDR GPU vote released, peer average/peak unchanged
+648	PASS: restored all 12 observed F-states, primary display remains F0
+649	PASS: 6 CX F-state transitions from Active/Idle during WDDM start and stop
+650	PASS: retired CX rejects stale provider and rebinding
+651	PASS: CX WDDM 9 invalid bindings, 3 balanced Active/Idle pairs across MMU1 and GMU failures
+652	PASS: WDDM -> Windows GMU adapter, sync timeout + partial unmap retains MMU and power through retry
+653	PASS: WDDM loses GX before IRQ arm, retains firmware and DMA, then drains on StopDevice
+655	PASS: IRQ mask readback before ring and arm, lost disarm and unreadable retry retain DMA until verified zero
+659	PASS: firmware pinned across failed power rollback, released before retry
+661	PASS: HFI queue-ready timeout rolls back; newer CM3 and matching HFI v2 START ACK allow SQE
+662	PASS: START accepts v2 outer ID 10 and legacy 126, rejects stale sequence, size mismatch, NACK and ERROR
+663	PASS: SMMU map and Linux IB + CACHE_FLUSH_TS wrap in the 32 KiB ring before the WPTR doorbell
+665	PASS: stale/shared/duplicate IRQs do not complete work; writeback + IRQ -> WDDM DPC -> fence 71
+669	PASS: 4097 IBs, retry dropped WPTR, IRQ+DPC, 32-bit wrap and unmap without QueryCurrentFence
+670	PASS: RPTR deadline, timeout without ring writes, invalid RPTR, retry same token, busy fast path
+671	PASS: single IRQ, early DPC, sync failure, query recovery, IRQ race, bare fence blocked, wrap retry
+672	PASS: ADL offset and lifetime through fence 4167; invalid, scattered and overflowing ADLs rejected
+673	PASS: inline completion/fault and late IRQ after unreadable WPTR status preserve ownership
+675	PASS: publisher exclusive lease, extra reference, busy withdrawal, final rundown, foreign GUID/version
+676	PASS: CP fault fails fence 4168, masks IRQ, and permits teardown retry without releasing an active SMMU domain
+677	PASS: conflicting GMU address quarantined without unmapping a neighbouring slot
+697	PASS: GMU/SQE retained, duplicate acquire, idempotent release, legacy probe
+698	PASS: 14 injected image failures, directory failure, IRQL/APC and null guards
+699	PASS 25 rejected ports, preflight and open: zero callbacks
+700	PASS GMU plan (41548 bytes), zero callbacks; valid port open returned POWER on first callback

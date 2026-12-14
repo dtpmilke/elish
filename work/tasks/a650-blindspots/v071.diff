@@ -1,0 +1,103 @@
+--- a/src/a650_engine.c
++++ b/src/a650_engine.c
+@@ -20,7 +20,7 @@
+ #define A650_HFI_QUEUE_TIMEOUT_US 10000u
+ #define A650_HFI_ACK_TIMEOUT_US 1000000u
+ #define A650_HFI_START_ID 10u
+-#define A650_HFI_ACK_ID 126u
++#define A650_HFI_LEGACY_ACK_ID 126u
+ #define A650_HFI_ACK_TYPE 1u
+ #define A650_HFI_ERROR_ID 100u
+ #define A650_HFI_RESPONSE_WORDS 19u
+@@ -109,13 +109,17 @@
+             if (count > A650_HFI_RESPONSE_WORDS || ((response[0] >> 8) & 0xffu) != count)
+                 return A650_START_HFI_PROTOCOL;
+             const uint32_t id = response[0] & 0xffu;
+-            if (id == A650_HFI_ERROR_ID)
+-                return A650_START_HFI_PROTOCOL;
+-            if (id == A650_HFI_ACK_ID) {
+-                if (count < 3 || ((response[0] >> 16) & 0xfu) != A650_HFI_ACK_TYPE)
++            /* V2 identifies replies by type. The outer ID can be the
++               original command ID (START=10). Match the embedded request
++               including its length and sequence, never just the outer ID. */
++            const uint32_t type = (response[0] >> 16) & 0xfu;
++            if (type == A650_HFI_ACK_TYPE) {
++                if (count < 3)
+                     return A650_START_HFI_PROTOCOL;
+                 if (response[1] == command)
+                     return response[2] == 0 ? A650_START_OK : A650_START_HFI_PROTOCOL;
++            } else if (id == A650_HFI_ERROR_ID || id == A650_HFI_LEGACY_ACK_ID) {
++                return A650_START_HFI_PROTOCOL;
+             }
+         }
+         if (elapsed >= A650_HFI_ACK_TIMEOUT_US)
+--- a/tests/mock_a650_hardware.h
++++ b/tests/mock_a650_hardware.h
+@@ -14,6 +14,7 @@
+     BOOLEAN legacy_marker, cm3_ready, hfi_ready, hfi_ack;
+     BOOLEAN zap_loaded, zap_authenticated;
+     BOOLEAN stale_only, nack, truncated_ack;
++    BOOLEAN legacy_ack_id, firmware_error, wrong_size_echo;
+     unsigned maps, unmaps, publish, doorbells;
+     unsigned boot_packets, boot_publications, stall_boot_packet;
+     unsigned drop_writes, wptr_attempts;
+@@ -151,11 +152,15 @@
+         return 0;
+     }
+     ++hw.hfi_replies;
+-    words[0] = 0x0001037e; /* v2 ACK, three DWORDs */
++    words[0] = hw.legacy_ack_id ? 0x0001037e : 0x0041030a;
+     words[1] = hw.hfi_command;
+     words[2] = hw.nack ? 2 : 0;
+     *count = hw.truncated_ack ? 2 : 3;
+-    if (hw.stale_only) {
++    if (hw.firmware_error) {
++        words[0] = 0x00400364; /* request, ID 100, not an ACK */
++    } else if (hw.wrong_size_echo) {
++        words[1] = (hw.hfi_command & 0xfff00000u) | 0x20a;
++    } else if (hw.stale_only) {
+         words[1] ^= 0x00100000; /* stale ACK sequence */
+     } else if (hw.hfi_replies == 1 && !hw.truncated_ack) {
+         /* Retained QCDX Q1 entry (FWT4B), with its ring padding omitted.
+@@ -371,6 +376,14 @@
+           hw.gmu_delay == 1000400 && hw.hfi_replies == 10001 && !hw.ring_control && !ops.kick);
+ 
+     RtlZeroMemory(&hw, sizeof(hw));
++    hw.wrong_size_echo = TRUE;
++    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_ACK_TIMEOUT);
++    CHECK(!hw.hfi_ack && !hw.ring_control && hw.stops == 4);
++    RtlZeroMemory(&hw, sizeof(hw));
++    hw.firmware_error = TRUE;
++    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_PROTOCOL);
++    CHECK(!hw.hfi_ack && hw.hfi_replies == 1 && hw.stops == 4);
++    RtlZeroMemory(&hw, sizeof(hw));
+     hw.nack = TRUE;
+     CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_PROTOCOL);
+     CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 4 && hw.stops == 4 &&
+@@ -422,6 +435,7 @@
+     RtlZeroMemory(&hw, sizeof(hw));
+     puts("PASS: GMU busy despite RPTR==WPTR, dropped and unreadable WPTR status block startup");
+     hw.legacy_marker = TRUE;
++    hw.legacy_ack_id = TRUE;
+     hw.cm3_ready_us = 100000;
+     hw.ack_delay_us = 999900; /* stale reply, then correct ACK right at the deadline */
+     CHECK(a650_engine_open(&hw_engine, port, &ops) == 0);
+@@ -518,6 +532,7 @@
+     CHECK(sources == 0 && children == 0 && hw.stage == A650_ENGINE_SQE &&
+           hw.starts == 11 && hw.waits == 1 && hw.hfi_replies == 2 && hw.mask == 0x00100200 && !hw.bad_order);
+     puts("PASS: HFI queue-ready timeout rolls back; newer CM3 and matching HFI v2 START ACK allow SQE");
++    puts("PASS: START accepts v2 outer ID 10 and legacy 126, rejects stale sequence, size mismatch, NACK and ERROR");
+ 
+     MmInitializeMdl(&ib_mdl, command_pages, sizeof(command_pages));
+     map.Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT2;
+--- a/render-only-arm64/ElishA650Render.inf
++++ b/render-only-arm64/ElishA650Render.inf
+@@ -4,7 +4,7 @@
+ ClassGuid={4D36E968-E325-11CE-BFC1-08002BE10318}
+ Provider=%ProviderName%
+ CatalogFile=ElishA650Render.cat
+-DriverVer=12/12/2026,0.7.0.0
++DriverVer=12/12/2026,0.7.1.0
+ PnpLockdown=1
+ 
+ [Manufacturer]

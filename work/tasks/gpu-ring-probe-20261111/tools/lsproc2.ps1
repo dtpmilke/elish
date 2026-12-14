@@ -1,0 +1,1 @@
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'debug-cycle|esp-write|esp-stage|boot-pep12c|fastboot|wait-ssh' } | ForEach-Object { "{0}`t{1}`t{2}" -f $_.ProcessId, $_.Name, $_.CommandLine.Substring(0,[Math]::Min(150,$_.CommandLine.Length)) }

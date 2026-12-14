@@ -1,0 +1,19 @@
+--- /mnt/c/elish-pc/data/xe/elish-gpu/work/v2m-20261104/package-v2m-32ea6acaf92a/gpu-v2m-rollback.ps1	2026-11-04 02:00:09.114519800 +0400
++++ scripts/gpu-v2m-rollback.ps1	2026-11-05 01:35:54.448320000 +0400
+@@ -1,7 +1,6 @@
+ $ErrorActionPreference='Stop'
+ $svc='HKLM:\SYSTEM\CurrentControlSet\Services\QCDX'
+ Set-ItemProperty $svc Start 4
+-Remove-Item C:\elish\gpu\armed -ErrorAction SilentlyContinue
+ if((Get-Service QCDX).Status -ne 'Stopped'){throw 'Driver still loaded'}
+ $target=(Get-ItemProperty $svc).ImagePath -replace '^\\SystemRoot',$env:SystemRoot
+ $backup='C:\elish\gpu\backup\v2m-pretest-20261104\qcdxkm8250.sys'
+@@ -9,6 +8,8 @@
+ if((Get-FileHash $backup -Algorithm SHA256).Hash -ne $expected){throw 'Backup hash mismatch'}
+ Copy-Item -LiteralPath $backup -Destination $target -Force
+ if((Get-FileHash $target -Algorithm SHA256).Hash -ne $expected){throw 'Rollback hash mismatch'}
++# файл восстановлен и проверен — только теперь снимаем armed (иначе сторож разоружен при плохом файле)
++Remove-Item C:\elish\gpu\armed -ErrorAction SilentlyContinue
+ 'Rollback complete'
+ Get-Date -Format s
+ Get-ItemProperty $svc | Select-Object Start | Format-List | Out-String

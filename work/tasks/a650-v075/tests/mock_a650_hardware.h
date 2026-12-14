@@ -1,0 +1,913 @@
+/* A650 transport fake. It owns memory and events; the driver owns sequencing,
+   ring construction, doorbell writes and the WDDM ISR/DPC. */
+#include "../src/a650_hfi.h"
+#define MOCK_WRAP_START 8187u
+#define MOCK_BOOT_START (MOCK_WRAP_START - 11u)
+
+static struct {
+    A650EngineStage stage;
+    A650EngineStage fail_wait;
+    A650EngineStage fail_stop;
+    A650EngineStage fail_start;
+    unsigned starts, waits, stops, syncs;
+    unsigned rptr_ticks, rptr_reads;
+    BOOLEAN fault_before_publish;
+    BOOLEAN fail_sync;
+    uint32_t gmu_delay, stage_delay, hfi_command, cm3_ready_us, ack_delay_us;
+    unsigned hfi_replies;
+    unsigned replay, sent, fail_at, fail_kind;
+    BOOLEAN legacy_marker, cm3_ready, hfi_ready, hfi_ack;
+    BOOLEAN zap_loaded, zap_authenticated;
+    BOOLEAN stale_only, nack, truncated_ack;
+    BOOLEAN legacy_ack_id, firmware_error, wrong_size_echo;
+    unsigned maps, unmaps, publish, doorbells;
+    unsigned boot_packets, boot_publications, stall_boot_packet;
+    unsigned drop_writes, wptr_attempts;
+    BOOLEAN dropped, cx_busy, unreadable_fence;
+    PVOID inline_irq_adapter;
+    A650RenderBackend *fault_on_retry;
+    uint32_t retry_fault_id;
+    uint32_t inline_status;
+    unsigned notifications, queued_dpcs, notified_dpcs;
+    uint32_t mask, status, ack, rptr, wptr, before_wptr;
+    uint32_t ring_lo, ring_hi, ring_control;
+    uint32_t last_id, last_type;
+    BOOLEAN mapped_boot;
+    BOOLEAN bad_order;
+    BOOLEAN reject_publish;
+} hw;
+static uint32_t *hardware_ring;
+static volatile uint32_t *hardware_fence;
+static ElishA650Resources hardware_resources;
+
+static int PortStart(void *context, A650EngineStage stage, const A6xxProfile *profile,
+                     const A650GmuFirmwarePlan *firmware)
+{
+    if (context != &hw || stage != hw.stage + 1 || profile->gpu_id != A6XX_GPU_A650 ||
+        strcmp(profile->gmu_firmware, "qcom/a650_gmu.bin") != 0 ||
+        strcmp(profile->sqe_firmware, "qcom/a650_sqe.fw") != 0)
+        return -1;
+    if (stage == A650_ENGINE_GMU) {
+        if (!firmware || firmware->image != gmu_fixture || firmware->payload_count != 7)
+            return -1;
+    } else if (firmware) {
+        return -1;
+    }
+    if (stage == hw.fail_start)
+        return -1;
+    if ((stage == A650_ENGINE_HFI && !hw.cm3_ready) ||
+        (stage == A650_ENGINE_ZAP_LOADED && !hw.hfi_ack) ||
+        (stage == A650_ENGINE_ZAP_AUTHENTICATED && !hw.zap_loaded) ||
+        (stage == A650_ENGINE_SQE && !hw.zap_authenticated))
+        hw.bad_order = TRUE;
+    hw.stage = stage;
+    hw.stage_delay = 0;
+    ++hw.starts;
+    if (stage == A650_ENGINE_SMMU)
+        hw.mapped_boot = TRUE;
+    if (stage == A650_ENGINE_ZAP_LOADED)
+        hw.zap_loaded = TRUE;
+    if (stage == A650_ENGINE_ZAP_AUTHENTICATED)
+        hw.zap_authenticated = TRUE;
+    if (stage == A650_ENGINE_SQE) {
+        if (!hw.mapped_boot || hw.mask || hw.ring_lo != (uint32_t)(MOCK_RING_VA & UINT32_MAX) ||
+            hw.ring_hi != (uint32_t)(MOCK_RING_VA >> 32) || hw.ring_control != 0x0800020c)
+            hw.bad_order = TRUE;
+        hw.rptr = hw.wptr = MOCK_BOOT_START;
+        hw.boot_packets = hw.boot_publications = 0;
+    }
+    return 0;
+}
+
+static int PortWaitSqe(void *context, uint32_t timeout_ms)
+{
+    if (context != &hw || hw.stage != A650_ENGINE_SQE || timeout_ms != 100 || !hw.hfi_ack)
+        return -1;
+    ++hw.waits;
+    return 0;
+}
+
+static uint32_t PortReadGmu(void *context, A650GmuRegister reg)
+{
+    ULONG offset;
+    if (context != &hw || hw.stage < A650_ENGINE_GMU ||
+        ElishA650GmuOffset(&hardware_resources, reg, &offset) != STATUS_SUCCESS) {
+        hw.bad_order = TRUE;
+        return UINT32_MAX;
+    }
+    switch (offset) {
+    case 0x24c30: return hw.cx_busy ? 1u << 23 : 0;
+    case 0x24c4c: return hw.unreadable_fence ? UINT32_MAX : hw.dropped;
+    case 0xafe0:
+        return hw.legacy_marker ? 0x20010004u : 0x20010005u;
+    case 0x14070:
+        if (hw.stage_delay < 200 || hw.stage_delay < hw.cm3_ready_us || hw.fail_wait == A650_ENGINE_GMU)
+            return 0;
+        hw.cm3_ready = TRUE;
+        return hw.legacy_marker ? 0xbabefaceu : 0x00200100u;
+    case 0x14600:
+        if (hw.fail_wait == A650_ENGINE_HFI)
+            return UINT32_MAX;
+        if (hw.stage_delay < 200)
+            return 0;
+        hw.hfi_ready = TRUE;
+        return 0x41;
+    }
+    hw.bad_order = TRUE;
+    return UINT32_MAX;
+}
+
+static void PortDelay(void *context, uint32_t delay)
+{
+    if (context != &hw || (delay != 100 && delay != 10))
+        hw.bad_order = TRUE;
+    hw.stage_delay += delay;
+    hw.gmu_delay += delay;
+    if (delay == 10 && hw.rptr_ticks && !--hw.rptr_ticks)
+        hw.rptr = hw.wptr;
+    if (delay == 10 && hw.fault_on_retry) {
+        A650RenderBackend *backend = hw.fault_on_retry;
+        hw.fault_on_retry = NULL;
+        hw.status |= A650_IRQ_CP_ERROR;
+        const A650IrqResult expected = hw.fault_before_publish ? A650_IRQ_ACK : A650_IRQ_FAULT;
+        if (backend->interrupt(backend->context, &hw.retry_fault_id) != expected)
+            hw.bad_order = TRUE;
+    }
+}
+
+static ULONG capture[2048], queues[ELISH_HFI_BYTES / sizeof(ULONG)];
+static uint32_t packets[6][160];
+static const unsigned positions[] = {0x3e0,0x80,0xbc,0xc0,0xc4,0xc8,0xcc};
+static const unsigned sizes[] = {160,59,2,4,2,4};
+
+static int LoadHfiCapture(const char *path)
+{
+    FILE *f = NULL;
+    CHECK(fopen_s(&f, path, "rb") == 0 && f);
+    CHECK(fread(capture, sizeof(ULONG), 2048, f) == 2048);
+    CHECK(fclose(f) == 0);
+    for (unsigned i = 0; i < 6; ++i) {
+        for (unsigned j = 0; j < sizes[i]; ++j)
+            packets[i][j] = capture[(positions[i] + j) & 1023u];
+        CHECK(packets[i][0] == capture[1024 + 0xac + i*4 + 1]);
+    }
+    return 0;
+}
+
+static int PortPrepareHfi(void *context, A650HfiPlan *plan)
+{
+    if (context != &hw || hw.stage != A650_ENGINE_HFI || !hw.hfi_ready)
+        return -1;
+    if (!hw.replay) {
+        plan->profile = A650_HFI_PLATFORM_PREPARED;
+        plan->first_sequence = 9;
+        return 0;
+    }
+    ElishInitHfiQueues(queues, 0);
+    queues[16] = queues[17] = positions[0];
+    queues[28] = queues[29] = 0xac;
+    plan->profile = A650_HFI_FWT4B;
+    plan->first_sequence = 0x12c;
+    for (unsigned i = 0; i < 6; ++i) {
+        plan->packet[i] = packets[i];
+        plan->words[i] = sizes[i];
+    }
+    if (hw.replay == 2) --plan->words[5];
+    if (hw.replay == 3) plan->packet[5] = packets[3];
+    if (hw.replay == 4) plan->profile = A650_HFI_UNSET;
+    if (hw.replay == 5) plan->packet[5] = NULL;
+    return 0;
+}
+
+static int PortSendHfi(void *context, const uint32_t *packet, size_t size)
+{
+    if (context != &hw || hw.stage != A650_ENGINE_HFI || !hw.hfi_ready || !packet)
+        return -1;
+    if (hw.replay) {
+        const unsigned i = hw.sent;
+        if (i >= 6 || hw.hfi_replies != i || size != sizes[i] || queues[17] != positions[i])
+            return -1;
+        if (hw.fail_at == i+1 && hw.fail_kind == 1)
+            return -1;
+        ULONG payload[160];
+        memcpy(payload, packet, size * sizeof(ULONG));
+        if (ElishWriteHfiCommand(queues, payload, (ULONG)size) || queues[17] != positions[i+1])
+            return -1;
+        for (unsigned j = 0; j < size; ++j) {
+            const unsigned at = (positions[i]+j) & 1023u;
+            if (queues[1024+at] != capture[at])
+                return -1;
+        }
+        ++hw.sent;
+        ULONG *reply = &queues[2048+queues[29]];
+        memcpy(reply, &capture[1024+queues[29]], 4*sizeof(ULONG));
+        if (hw.fail_at == hw.sent) {
+            if (hw.fail_kind == 2) reply[2] = 1;
+            if (hw.fail_kind == 3) reply[1] ^= 1u << 20;
+            if (hw.fail_kind == 4) reply[0] ^= 1u;
+        }
+        queues[29] += 4;
+    } else if (size != 1 || packet[0] != 0x0090010a)
+        return -1;
+    hw.hfi_command = packet[0];
+    return 0;
+}
+
+static int PortReceiveHfi(void *context, uint32_t *words, size_t capacity, size_t *count)
+{
+    if (context != &hw || !hw.hfi_command || capacity < 3)
+        return -1;
+    if (hw.replay) {
+        ULONG reply[4], length;
+        if (capacity < 4 || ElishReadHfiResponse(queues, reply, 4, &length))
+            return -1;
+        *count = length;
+        if (length) {
+            memcpy(words, reply, length*sizeof(ULONG));
+            ++hw.hfi_replies;
+            hw.hfi_ack = hw.hfi_replies == 6 && !reply[2];
+        }
+        return 0;
+    }
+    if (hw.stage_delay - 200u < hw.ack_delay_us) {
+        *count = 0;
+        return 0;
+    }
+    ++hw.hfi_replies;
+    words[0] = hw.legacy_ack_id ? 0x0001037e : 0x0041030a;
+    words[1] = hw.hfi_command;
+    words[2] = hw.nack ? 2 : 0;
+    *count = hw.truncated_ack ? 2 : 3;
+    if (hw.firmware_error) {
+        words[0] = 0x00400364; /* request, ID 100, not an ACK */
+    } else if (hw.wrong_size_echo) {
+        words[1] = (hw.hfi_command & 0xfff00000u) | 0x20a;
+    } else if (hw.stale_only) {
+        words[1] ^= 0x00100000; /* stale ACK sequence */
+    } else if (hw.hfi_replies == 1 && !hw.truncated_ack) {
+        /* Retained QCDX Q1 entry (FWT4B), with its ring padding omitted.
+           It acknowledges request 0x1350041e, not our HFI v2 START. */
+        words[0] = 0x0091031e;
+        words[1] = 0x1350041e;
+        words[2] = 0;
+    } else if (!hw.nack && !hw.truncated_ack) {
+        hw.hfi_ack = TRUE;
+    }
+    return 0;
+}
+
+static int PortStop(void *context, A650EngineStage stage)
+{
+    if (context != &hw || stage != hw.stage || stage == A650_ENGINE_OFF || hw.mask)
+        return -1;
+    if (stage == hw.fail_stop)
+        return -1;
+    ++hw.stops;
+    hw.stage = (A650EngineStage)(stage - 1);
+    if (stage == A650_ENGINE_ZAP_AUTHENTICATED)
+        hw.zap_authenticated = FALSE;
+    if (stage == A650_ENGINE_ZAP_LOADED)
+        hw.zap_loaded = FALSE;
+    if (stage == A650_ENGINE_HFI) {
+        hw.hfi_command = 0;
+        hw.hfi_ready = FALSE;
+        hw.hfi_ack = FALSE;
+    }
+    if (stage == A650_ENGINE_GMU)
+        hw.cm3_ready = FALSE;
+    if (stage == A650_ENGINE_SMMU) {
+        hw.mapped_boot = FALSE;
+        RtlZeroMemory(simple_engine.mappings, sizeof(simple_engine.mappings));
+    }
+    return 0;
+}
+
+static int PortMap(void *context, const A650Map *map)
+{
+    if (context != &hw || !hw.mapped_boot || hw.stage != A650_ENGINE_SQE)
+        return -1;
+    ++hw.maps;
+    return MockMap(&simple_engine, map);
+}
+
+static int PortUnmap(void *context, const A650Map *map, uint64_t dummy)
+{
+    if (context != &hw || !hw.mapped_boot || dummy != 0x200000)
+        return -1;
+    ++hw.unmaps;
+    return MockUnmap(&simple_engine, map, dummy);
+}
+
+static uint32_t PortRead(void *context, uint32_t reg)
+{
+    if (context != &hw || hw.stage < A650_ENGINE_HFI)
+        hw.bad_order = TRUE;
+    switch (reg) {
+    case 0x0201: return hw.status;
+    case 0x0210: return 0;
+    case 0x0806: ++hw.rptr_reads; return hw.rptr;
+    case 0x0807: return hw.wptr;
+    default: hw.bad_order = TRUE; return 0;
+    }
+}
+
+static void PortWrite(void *context, uint32_t reg, uint32_t value)
+{
+    if (context != &hw || hw.stage < A650_ENGINE_HFI)
+        hw.bad_order = TRUE;
+    switch (reg) {
+    case 0x0037: hw.ack = value; hw.status &= ~value; break;
+    case 0x0038: hw.mask = value; break;
+    case 0x0800: hw.ring_lo = value; break;
+    case 0x0801: hw.ring_hi = value; break;
+    case 0x0802: hw.ring_control = value; break;
+    case 0x0807:
+        ++hw.wptr_attempts;
+        hw.dropped = hw.drop_writes != 0;
+        if (hw.dropped) {
+            --hw.drop_writes;
+            break;
+        }
+        if (hw.boot_packets < 2) {
+            const uint32_t start = hw.wptr;
+            const uint32_t expected_header = hw.boot_packets ? 0x70e60001u : 0x70c80008u;
+            const uint32_t expected_end = start + (hw.boot_packets ? 2u : 9u);
+            if (hw.boot_publications != hw.boot_packets + 1 || hw.stage != A650_ENGINE_SQE ||
+                !hw.zap_authenticated || !hw.waits || hw.mask ||
+                hardware_ring[start] != expected_header || value != expected_end)
+                hw.bad_order = TRUE;
+            ++hw.boot_packets;
+            hw.wptr = value;
+            if (hw.stall_boot_packet != hw.boot_packets)
+                hw.rptr = value;
+            break;
+        }
+        if (!hw.publish || hw.publish != hw.doorbells + 1 || hw.stage != A650_ENGINE_SQE)
+            hw.bad_order = TRUE;
+        hw.before_wptr = hw.wptr;
+        hw.wptr = value;
+        ++hw.doorbells;
+        if (hw.inline_irq_adapter) {
+            hw.rptr = value;
+            *hardware_fence = hardware_ring[(hw.before_wptr + 8) % A650_HW_RING_WORDS];
+            hw.status |= hw.inline_status;
+            if (!callbacks.DxgkDdiInterruptRoutine(hw.inline_irq_adapter, 0))
+                hw.bad_order = TRUE;
+        }
+        break;
+    default: hw.bad_order = TRUE; break;
+    }
+}
+
+static int PortClearFence(void *context)
+{
+    if (context != &hw || !hw.mapped_boot)
+        return -1;
+    *hardware_fence = 0;
+    return 0;
+}
+
+static uint32_t PortReadFence(void *context)
+{
+    if (context != &hw || !hw.mapped_boot)
+        hw.bad_order = TRUE;
+    return *hardware_fence;
+}
+
+static int PortPublishRing(void *context)
+{
+    if (context != &hw || !hw.mapped_boot || hw.reject_publish)
+        return -1;
+    if (hw.boot_packets < 2)
+        ++hw.boot_publications;
+    else
+        ++hw.publish;
+    return 0;
+}
+
+static NTSTATUS APIENTRY MockSyncIrq(HANDLE device, PKSYNCHRONIZE_ROUTINE routine,
+                                    PVOID context, ULONG message, PBOOLEAN done)
+{
+    if (device != &mock_pdo || message)
+        return STATUS_INVALID_PARAMETER;
+    ++hw.syncs;
+    if (hw.fail_sync)
+        return STATUS_IO_DEVICE_ERROR;
+    *done = routine(context);
+    return STATUS_SUCCESS;
+}
+
+static VOID APIENTRY MockNotifyIrq(HANDLE device, const DXGKARGCB_NOTIFY_INTERRUPT_DATA *data)
+{
+    if (device != &mock_pdo)
+        hw.bad_order = TRUE;
+    ++hw.notifications;
+    hw.last_type = data->InterruptType;
+    if (data->InterruptType == DXGK_INTERRUPT_DMA_COMPLETED)
+        hw.last_id = data->DmaCompleted.SubmissionFenceId;
+    else if (data->InterruptType == DXGK_INTERRUPT_DMA_FAULTED && data->DmaFaulted.Status == STATUS_IO_DEVICE_ERROR)
+        hw.last_id = data->DmaFaulted.FaultedFenceId;
+    else
+        hw.bad_order = TRUE;
+}
+
+static BOOLEAN APIENTRY MockQueueDpc(HANDLE device)
+{
+    if (device != &mock_pdo)
+        hw.bad_order = TRUE;
+    ++hw.queued_dpcs;
+    return TRUE;
+}
+
+static VOID APIENTRY MockNotifyDpc(HANDLE device)
+{
+    if (device != &mock_pdo)
+        hw.bad_order = TRUE;
+    ++hw.notified_dpcs;
+}
+
+static uint32_t HardwareWord(unsigned index)
+{
+    return hardware_ring[(hw.before_wptr + index) % A650_HW_RING_WORDS];
+}
+
+static int TestHfiReplay(const A650HardwarePort *port)
+{
+    A650Engine engine = {0};
+    A650RenderBackend ops = {0};
+    for (unsigned mode = 2; mode <= 5; ++mode) {
+        RtlZeroMemory(&hw, sizeof(hw));
+        hw.replay = mode;
+        CHECK(a650_engine_open(&engine, port, &ops) == A650_START_HFI_PROTOCOL);
+        CHECK(!hw.sent && hw.starts == 4 && hw.stops == 4 && !ops.kick);
+    }
+    for (unsigned stage = 1; stage <= 6; ++stage) {
+        for (unsigned kind = 1; kind <= 4; ++kind) {
+            RtlZeroMemory(&hw, sizeof(hw));
+            hw.replay = 1;
+            hw.fail_at = stage;
+            hw.fail_kind = kind;
+            CHECK(a650_engine_open(&engine, port, &ops) ==
+                  (kind == 3 ? A650_START_HFI_ACK_TIMEOUT : A650_START_HFI_PROTOCOL));
+            CHECK(hw.sent == stage - (kind == 1 ? 1u : 0u) && hw.hfi_replies == hw.sent);
+            CHECK(hw.starts == 4 && hw.stops == 4 && hw.stage == A650_ENGINE_OFF &&
+                  !hw.mapped_boot && !hw.ring_control && !hw.boot_packets && !hw.bad_order && !ops.kick);
+        }
+    }
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.replay = 1;
+    CHECK(a650_engine_open(&engine, port, &ops) == A650_START_OK);
+    CHECK(hw.sent == 6 && hw.hfi_replies == 6 && hw.hfi_ack && !hw.bad_order &&
+          hw.boot_packets == 2 && hw.stage == A650_ENGINE_SQE);
+    CHECK(ops.close(ops.context) == 0 && hw.stops == 7 && !hw.mapped_boot);
+    RtlZeroMemory(&hw, sizeof(hw));
+    puts("PASS: FWT4B 6 real packets and ACKs, 4 invalid plans, 24 per-stage failures, rollback and retry");
+    return 0;
+}
+
+static int TestGmuHandshake(const A650HardwarePort *port)
+{
+    A650Engine hw_engine = {0};
+    A650RenderBackend ops = {0};
+    A650HardwarePort truncated = *port;
+    --truncated.gmu_image_bytes;
+    CHECK(a650_engine_open(&hw_engine, &truncated, &ops) == A650_START_GMU_FIRMWARE);
+    CHECK(!hw.starts && !hw.stops && hw.stage == A650_ENGINE_OFF && !ops.kick);
+    puts("PASS: malformed GMU firmware stops before the power callback");
+
+    hw.fail_start = A650_ENGINE_POWERED;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_POWER);
+    CHECK(!hw.starts && !hw.stops && !ops.kick);
+    hw.fail_start = A650_ENGINE_SMMU;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_SMMU);
+    CHECK(hw.starts == 1 && hw.stops == 1 && hw.stage == A650_ENGINE_OFF && !hw.mapped_boot);
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.fail_wait = A650_ENGINE_GMU;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_CM3_TIMEOUT);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 3 && hw.stops == 3 &&
+          hw.gmu_delay == 100000 && !hw.hfi_replies && !hw.ring_control && !ops.kick);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.stale_only = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_ACK_TIMEOUT);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 4 && hw.stops == 4 &&
+          hw.gmu_delay == 1000400 && hw.hfi_replies == 10001 && !hw.ring_control && !ops.kick);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.wrong_size_echo = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_ACK_TIMEOUT);
+    CHECK(!hw.hfi_ack && !hw.ring_control && hw.stops == 4);
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.firmware_error = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_PROTOCOL);
+    CHECK(!hw.hfi_ack && hw.hfi_replies == 1 && hw.stops == 4);
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.nack = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_PROTOCOL);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 4 && hw.stops == 4 &&
+          hw.hfi_replies == 2 && !hw.ring_control && !ops.kick);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.truncated_ack = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_HFI_PROTOCOL);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 4 && hw.stops == 4 &&
+          hw.hfi_replies == 1 && !hw.ring_control && !ops.kick);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.fail_start = A650_ENGINE_ZAP_LOADED;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_ZAP_LOAD);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 4 && hw.stops == 4 &&
+          !hw.zap_loaded && !hw.mapped_boot && !hw.waits && !hw.ring_control && !ops.kick);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.fail_start = A650_ENGINE_ZAP_AUTHENTICATED;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_ZAP_AUTH);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 5 && hw.stops == 5 &&
+          !hw.zap_loaded && !hw.zap_authenticated && !hw.mapped_boot && !hw.waits &&
+          !hw.ring_control && !ops.kick && !hw.bad_order);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.stall_boot_packet = 1;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_CP_INIT);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.stage_delay == 100000 && hw.boot_packets == 1 &&
+          hw.stops == 7 && !hw.mapped_boot && !ops.kick && !hw.bad_order);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.stall_boot_packet = 2;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_CP_SECURE_EXIT);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.stage_delay == 100000 && hw.boot_packets == 2 &&
+          hw.stops == 7 && !hw.mapped_boot && !ops.kick && !hw.bad_order);
+
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.cx_busy = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_CP_INIT);
+    CHECK(hw.rptr == hw.wptr && hw.stage_delay == 100000 && hw.boot_packets == 1 && hw.stops == 7);
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.drop_writes = 300;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_CP_INIT);
+    CHECK(hw.wptr_attempts == 201 && hw.stage_delay == 2000 && !hw.boot_packets && hw.stops == 7);
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.unreadable_fence = TRUE;
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_CP_INIT);
+    CHECK(hw.wptr_attempts == 1 && hw.stops == 7);
+    RtlZeroMemory(&hw, sizeof(hw));
+    puts("PASS: GMU busy despite RPTR==WPTR, dropped and unreadable WPTR status block startup");
+    hw.legacy_marker = TRUE;
+    hw.legacy_ack_id = TRUE;
+    hw.cm3_ready_us = 100000;
+    hw.ack_delay_us = 999900; /* stale reply, then correct ACK right at the deadline */
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == 0);
+    CHECK(hw.gmu_delay == 1100200);
+    CHECK(hw.stage == A650_ENGINE_SQE && hw.starts == 7 && hw.hfi_replies == 2 &&
+          hw.cm3_ready && hw.hfi_ack && hw.zap_authenticated && hw.boot_packets == 2 &&
+          hw.rptr == MOCK_WRAP_START && hw.wptr == MOCK_WRAP_START && !hw.bad_order);
+    static const uint32_t startup[] = {0x70c80008u, 0x2fu, 3u, 0x20000000u, 0u, 0u, 0u, 0u, 0u, 0x70e60001u, 0u};
+    CHECK(memcmp(&hardware_ring[MOCK_BOOT_START], startup, sizeof(startup)) == 0);
+    uint32_t packet[] = {0x70bf8003, 0, 1, 6};
+    A6xxRing retry_ring = {0};
+    retry_ring.words = packet;
+    retry_ring.capacity = retry_ring.used_words = 4;
+    hw.drop_writes = 1;
+    hw.fault_on_retry = &ops;
+    ops.enable_irq(ops.context);
+    CHECK(ops.kick(ops.context, &retry_ring, 1, 71) == 0);
+    uint64_t observed = 0;
+    CHECK(hw.retry_fault_id == 71 && !hw.mask && !hw.doorbells && !hw.bad_order);
+    CHECK(hw.wptr_attempts == 3 && ops.completed(ops.context, &observed) != 0);
+    puts("PASS: CP fault inside dropped-WPTR retry delay prevents a second user doorbell");
+    CHECK(ops.close(ops.context) == 0 && hw.stops == 7 && !hw.zap_loaded &&
+          !hw.zap_authenticated && !hw.mapped_boot);
+    RtlZeroMemory(&hw, sizeof(hw));
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_OK);
+    ops.enable_irq(ops.context);
+    CHECK(ops.kick(ops.context, &retry_ring, 1, 93) == 0);
+    uint32_t report = 0;
+    hw.status = A650_IRQ_CACHE_FLUSH_TS;
+    CHECK(ops.interrupt(ops.context, &report) == A650_IRQ_DEFERRED && !report);
+    *hardware_fence = 1;
+    hw.status = UINT32_MAX;
+    CHECK(ops.retry_interrupt(ops.context, &report) == A650_IRQ_DEFERRED && !report &&
+          hw.status == UINT32_MAX && hw.mask);
+    hw.status = A650_IRQ_CP_ERROR | 0x80;
+    CHECK(ops.retry_interrupt(ops.context, &report) == A650_IRQ_FAULT && report == 93 &&
+          hw.status == 0x80 && !hw.mask && !hw_engine.completed_sequence);
+    CHECK(ops.retry_interrupt(ops.context, &report) == A650_IRQ_NONE);
+    CHECK(ops.close(ops.context) == 0 && hw.stops == 7 && !hw.bad_order);
+    RtlZeroMemory(&hw, sizeof(hw));
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_OK);
+    CHECK(ops.kick(ops.context, &retry_ring, 1, 94) == 0);
+    hw.status = A650_IRQ_CACHE_FLUSH_TS;
+    CHECK(ops.interrupt(ops.context, &report) == A650_IRQ_DEFERRED);
+    CHECK(ops.close(ops.context) == 0 && !hw_engine.deferred_sequence && !hw.bad_order);
+    CHECK(ops.retry_interrupt(ops.context, &report) == A650_IRQ_NONE);
+    RtlZeroMemory(&hw, sizeof(hw));
+    puts("PASS: deferred fence blocked on unreadable status, CP fault wins, close drops deferred state");
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_OK);
+    A650RenderQueue idle = {0};
+    CHECK(a650_render_open(&idle, &ops) == A650_RENDER_OK);
+    ops.enable_irq(ops.context);
+    hw.status = A650_IRQ_CP_ERROR;
+    report = 0;
+    CHECK(ops.interrupt(ops.context, &report) == A650_IRQ_ACK && !report && !hw.mask);
+    uint32_t idle_id = 55;
+    A650RenderResult idle_status = a650_render_poll(&idle, &idle_id);
+    printf("IDLE_CP faulted=%ld poll=%d output=%u\n", hw_engine.faulted, (int)idle_status, idle_id);
+    CHECK(idle_status == A650_RENDER_BACKEND_ERROR && idle_id == 55);
+    CHECK(a650_render_close(&idle) == A650_RENDER_OK);
+    RtlZeroMemory(&hw, sizeof(hw));
+    CHECK(a650_engine_open(&hw_engine, port, &ops) == A650_START_OK);
+    ops.enable_irq(ops.context);
+    hw.rptr = hw.before_wptr;
+    CHECK(hw.rptr != hw.wptr);
+    hw.rptr_ticks = 1;
+    hw.fault_before_publish = TRUE;
+    hw.fault_on_retry = &ops;
+    CHECK(ops.kick(ops.context, &retry_ring, 1, 95) != 0);
+    CHECK(hw.rptr == hw.wptr && !hw.mask && !hw.publish && !hw.doorbells && !hw.retry_fault_id &&
+          hw_engine.faulted && !hw_engine.pending_sequence && !hw.bad_order);
+    CHECK(ops.close(ops.context) == 0 && hw.stops == 7);
+    RtlZeroMemory(&hw, sizeof(hw));
+    puts("PASS: idle CP error fails poll; CP fault during RPTR catch-up blocks publication");
+    puts("PASS: CM3 100 ms, HFI queue 10 ms, START ACK 1000 ms; stale/malformed/NACK and rollback");
+    puts("PASS: ZAP load and authentication failures preserve the CP ring and unwind the platform stages");
+    puts("PASS: CP ME_INIT and authenticated secure exit packets drain in order or roll back on timeout");
+    return 0;
+}
+
+static int TestHardwareEngine(void)
+{
+    DXGKRNL_INTERFACE dxgk = {0};
+    DXGK_START_INFO start = {0};
+    DXGKARG_SUBMITCOMMANDVIRTUAL submit = {0};
+    DXGKARG_QUERYCURRENTFENCE fence = {0};
+    DXGKARG_BUILDPAGINGBUFFER unmap = {0};
+    DXGKARG_BUILDPAGINGBUFFER map = {0};
+    MDL ib_mdl;
+    PVOID adapter = NULL;
+    ULONG sources = 1, children = 1;
+
+    ElishBootDma dma = {0};
+    ElishA650DmaOps dma_ops;
+    MockResources();
+    CHECK(ElishFindA650Resources(&gpu0_resources.header, &hardware_resources) == STATUS_SUCCESS);
+    MockConfigureDma(&dxgk);
+    CHECK(ElishGetA650DmaOps(&dxgk, &dma_ops) == STATUS_SUCCESS);
+    CHECK(dma_ops.allocate_boot(&dma_ops, &dma) == STATUS_SUCCESS);
+    hardware_ring = dma.ring_cpu;
+    hardware_fence = dma.fence_cpu;
+
+    const A650HardwarePort port = {
+        &hw, hardware_ring, dma.ring_logical, dma.fence_logical, gmu_fixture, gmu_fixture_bytes,
+        PortStart, PortWaitSqe,
+        PortReadGmu, PortDelay, PortPrepareHfi, PortSendHfi, PortReceiveHfi,
+        PortStop, PortMap, PortUnmap, PortRead, PortWrite, PortClearFence, PortReadFence, PortPublishRing
+    };
+    CHECK(TestHfiReplay(&port) == 0);
+    CHECK(!RetryAtInterrupt(NULL));
+    CHECK(TestGmuHandshake(&port) == 0);
+    mock_hardware_port = &port;
+    open_mock = FALSE;
+    dxgk.DeviceHandle = &mock_pdo;
+    dxgk.DxgkCbGetDeviceInformation = MockDeviceInfo;
+    dxgk.DxgkCbSynchronizeExecution = MockSyncIrq;
+    dxgk.DxgkCbNotifyInterrupt = MockNotifyIrq;
+    dxgk.DxgkCbQueueDpc = MockQueueDpc;
+    dxgk.DxgkCbNotifyDpc = MockNotifyDpc;
+
+    CHECK(callbacks.DxgkDdiAddDevice(&mock_pdo, &adapter) == STATUS_SUCCESS);
+    CHECK(callbacks.DxgkDdiInterruptRoutine && callbacks.DxgkDdiDpcRoutine);
+    CHECK(!callbacks.DxgkDdiInterruptRoutine(adapter, 0));
+    hw.fail_start = A650_ENGINE_POWERED;
+    CHECK(callbacks.DxgkDdiStartDevice(adapter, &start, &dxgk, &sources, &children) == STATUS_IO_DEVICE_ERROR);
+    CHECK(!mock_fw_live);
+    hw.fail_start = A650_ENGINE_SMMU;
+    hw.fail_stop = A650_ENGINE_POWERED;
+    CHECK(callbacks.DxgkDdiStartDevice(adapter, &start, &dxgk, &sources, &children) == STATUS_IO_DEVICE_ERROR);
+    CHECK(hw.stage == A650_ENGINE_POWERED && mock_fw_live == 1);
+    const unsigned retained = mock_fw_acquires;
+    CHECK(callbacks.DxgkDdiStartDevice(adapter, &start, &dxgk, &sources, &children) == STATUS_IO_DEVICE_ERROR);
+    CHECK(mock_fw_live == 1 && mock_fw_acquires == retained);
+    hw.fail_stop = A650_ENGINE_OFF;
+    CHECK(callbacks.DxgkDdiStartDevice(adapter, &start, &dxgk, &sources, &children) == STATUS_IO_DEVICE_ERROR);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 2 && hw.stops == 2 && !hw.mapped_boot);
+    CHECK(!mock_fw_live && mock_fw_acquires == retained + 1);
+    puts("PASS: firmware pinned across failed power rollback, released before retry");
+    RtlZeroMemory(&hw, sizeof(hw));
+    hw.fail_wait = A650_ENGINE_HFI;
+    CHECK(callbacks.DxgkDdiStartDevice(adapter, &start, &dxgk, &sources, &children) == STATUS_IO_TIMEOUT);
+    CHECK(hw.stage == A650_ENGINE_OFF && hw.starts == 4 && hw.stops == 4 &&
+          !hw.mapped_boot && !hw.mask && !hw.doorbells && !hw.hfi_replies && hw.gmu_delay == 10200);
+    hw.fail_wait = A650_ENGINE_OFF;
+    CHECK(callbacks.DxgkDdiStartDevice(adapter, &start, &dxgk, &sources, &children) == STATUS_SUCCESS);
+    CHECK(sources == 0 && children == 0 && hw.stage == A650_ENGINE_SQE &&
+          hw.starts == 11 && hw.waits == 1 && hw.hfi_replies == 2 && hw.mask == 0x00100200 && !hw.bad_order);
+    puts("PASS: HFI queue-ready timeout rolls back; newer CM3 and matching HFI v2 START ACK allow SQE");
+    puts("PASS: START accepts v2 outer ID 10 and legacy 126, rejects stale sequence, size mismatch, NACK and ERROR");
+    HANDLE device = NULL;
+    CHECK(CreateTestOwner(adapter, &device, &submit.hContext) == 0);
+
+    MmInitializeMdl(&ib_mdl, command_pages, sizeof(command_pages));
+    map.Operation = DXGK_OPERATION_MAP_APERTURE_SEGMENT2;
+    map.MapApertureSegment2.SegmentId = A650_APERTURE_SEGMENT;
+    map.MapApertureSegment2.NumberOfPages = 1;
+    map.MapApertureSegment2.AdlOffset = 1;
+    map.MapApertureSegment2.Adl.PageCount = 1;
+    CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &map) == STATUS_INVALID_PARAMETER);
+    map.MapApertureSegment2.Adl.PageCount = 2;
+    CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &map) == STATUS_NOT_SUPPORTED);
+    map.MapApertureSegment2.Adl.Flags.Contiguous = TRUE;
+    map.MapApertureSegment2.Adl.BasePageNumber = UINT64_MAX / A650_PAGE_BYTES;
+    CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &map) == STATUS_INVALID_PARAMETER && !hw.maps);
+    map.MapApertureSegment2.Adl.BasePageNumber = MOCK_IB_LOGICAL_PAGE - 1;
+    CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &map) == STATUS_SUCCESS && hw.maps == 1);
+    RtlZeroMemory(&map, sizeof(map));
+    unmap.Operation = DXGK_OPERATION_UNMAP_APERTURE_SEGMENT;
+    unmap.UnmapApertureSegment.SegmentId = A650_APERTURE_SEGMENT;
+    unmap.UnmapApertureSegment.NumberOfPages = 1;
+    unmap.UnmapApertureSegment.DummyPage.QuadPart = 0x200000;
+    CHECK(submit.hContext && submit.hContext != adapter);
+    submit.DmaBufferVirtualAddress = A650_APERTURE_BASE;
+    submit.DmaBufferSize = 24;
+    submit.SubmissionFenceId = 71;
+    hw.reject_publish = TRUE;
+    CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_IO_DEVICE_ERROR && !hw.doorbells);
+    hw.reject_publish = FALSE;
+    hw.drop_writes = 2;
+    const unsigned attempts = hw.wptr_attempts;
+    CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_SUCCESS);
+    CHECK(hw.wptr_attempts == attempts + 3 && hw.doorbells == 1 && !hw.dropped);
+    CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &unmap) == STATUS_DEVICE_BUSY && !hw.unmaps);
+    CHECK(hw.doorbells == 1 && hw.before_wptr == MOCK_WRAP_START && hw.wptr == 4 && !hw.bad_order);
+    CHECK(HardwareWord(0) == 0x70bf8003 && HardwareWord(1) == 0 && HardwareWord(2) == 1 && HardwareWord(3) == 6);
+    CHECK(HardwareWord(4) == 0x70460004 && HardwareWord(5) == 0x80000004 &&
+          HardwareWord(6) == (uint32_t)(MOCK_FENCE_VA & UINT32_MAX) && HardwareWord(7) == 2 && HardwareWord(8) == 1);
+    CHECK(MockResolve(&simple_engine, ((uint64_t)HardwareWord(2) << 32) | HardwareWord(1), HardwareWord(3) * 4u) ==
+          command_pages + A650_PAGE_BYTES);
+    CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_SUCCESS && fence.CurrentFence == 0);
+    puts("PASS: SMMU map and Linux IB + CACHE_FLUSH_TS wrap in the 32 KiB ring before the WPTR doorbell");
+
+    hw.status = 0x80;
+    CHECK(!callbacks.DxgkDdiInterruptRoutine(adapter, 0) && hw.status == 0x80);
+    hw.status |= 0x00100000;
+    CHECK(callbacks.DxgkDdiInterruptRoutine(adapter, 0) && hw.ack == 0x00100000 &&
+          hw.status == 0x80 && !hw.notifications);
+    *hardware_fence = HardwareWord(8);
+    hw.rptr = hw.wptr;
+    CHECK(hw.queued_dpcs == 1);
+    callbacks.DxgkDdiDpcRoutine(adapter);
+    CHECK(hw.notifications == 1 && hw.notified_dpcs == 1 && hw.syncs == 1 && hw.queued_dpcs == 1);
+    CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_SUCCESS);
+    printf("ONE_IRQ late writeback: completed=%u notifications=%u queued=%u\n",
+           fence.CurrentFence, hw.notifications, hw.queued_dpcs);
+    CHECK(fence.CurrentFence == 71 && hw.notifications == 1 && hw.last_id == 71 &&
+          hw.last_type == DXGK_INTERRUPT_DMA_COMPLETED);
+    callbacks.DxgkDdiDpcRoutine(adapter);
+    callbacks.DxgkDdiDpcRoutine(adapter);
+    CHECK(hw.notified_dpcs == 1);
+    hw.status |= 0x00100000;
+    CHECK(callbacks.DxgkDdiInterruptRoutine(adapter, 0) && hw.notifications == 1);
+    puts("PASS: stale/shared/duplicate IRQs do not complete work; writeback + IRQ -> WDDM DPC -> fence 71");
+
+    /* Do not make QueryCurrentFence a prerequisite for the next work item. */
+    for (uint32_t sequence = 2; sequence <= 4097; ++sequence) {
+        if (sequence == 4096)
+            ((ElishRenderAdapter *)adapter)->queue.gpu.ring.next_fence = UINT32_MAX;
+        const uint32_t token = sequence == 4096 ? UINT32_MAX : sequence == 4097 ? 1u : sequence;
+        submit.SubmissionFenceId = sequence + 70;
+        hw.unreadable_fence = sequence == 2 || sequence == 3;
+        hw.inline_irq_adapter = sequence == 2 ? adapter : NULL;
+        hw.inline_status = A650_IRQ_CACHE_FLUSH_TS;
+        if (sequence == 9) {
+            const ElishRenderAdapter *a = adapter;
+            const unsigned reads = hw.rptr_reads, elapsed = hw.stage_delay, writes = hw.wptr_attempts;
+            const uint32_t wp = hw.wptr;
+            static uint32_t saved[A650_HW_RING_WORDS];
+            memcpy(saved, hardware_ring, sizeof(saved));
+            hw.rptr = hw.before_wptr;
+            hw.rptr_ticks = 11;
+            CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_IO_TIMEOUT);
+            CHECK(hw.rptr_ticks == 1 && hw.rptr_reads == reads + 11 && hw.stage_delay == elapsed + 100);
+            CHECK(hw.publish == 8 && hw.doorbells == 8 && hw.wptr_attempts == writes && hw.wptr == wp);
+            CHECK(a->queue.gpu.ring.next_fence == 9 && !a->queue.gpu.ring.used_words &&
+                  !a->engine.pending_sequence && a->queue.submitted_id == 78 &&
+                  a->queue.completed_id == 78 && !memcmp(saved, hardware_ring, sizeof(saved)));
+            hw.rptr_ticks = 0;
+            hw.rptr = UINT32_MAX;
+            CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_IO_DEVICE_ERROR);
+            hw.rptr = A650_HW_RING_WORDS;
+            CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_IO_DEVICE_ERROR);
+            CHECK(hw.rptr_reads == reads + 13 && hw.stage_delay == elapsed + 100 &&
+                  hw.wptr_attempts == writes && !memcmp(saved, hardware_ring, sizeof(saved)));
+            hw.rptr = wp;
+        }
+        if (sequence == 7 || sequence == 8) {
+            hw.rptr = hw.before_wptr;
+            hw.rptr_ticks = sequence == 7 ? 2 : 10;
+        }
+        const unsigned start_reads = hw.rptr_reads, start_delay = hw.stage_delay;
+        NTSTATUS next = callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit);
+        if (!NT_SUCCESS(next))
+            printf("AFTER_IRQ next=%lu status=0x%08lx doorbells=%u notifications=%u\n",
+                   (ULONG)sequence, (ULONG)next, hw.doorbells, hw.notifications);
+        CHECK(next == STATUS_SUCCESS);
+        CHECK(hw.doorbells == sequence && HardwareWord(8) == token);
+        if (sequence >= 7 && sequence <= 9) {
+            const unsigned ticks = sequence == 7 ? 2 : sequence == 8 ? 10 : 0;
+            CHECK(hw.rptr_reads == start_reads + ticks + 1 && hw.stage_delay == start_delay + 10 * ticks);
+            CHECK(hw.publish == sequence && !hw.rptr_ticks);
+            printf("RPTR seq=%u wait_us=%u token=%u publications=%u\n", sequence,
+                   hw.stage_delay - start_delay, token, hw.publish);
+        }
+        if (sequence == 2) {
+            CHECK(hw.notifications == 2 && hw.last_id == 72);
+        } else if (sequence == 3) {
+            CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_IO_DEVICE_ERROR);
+            CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &unmap) == STATUS_IO_DEVICE_ERROR && !hw.unmaps);
+        } else {
+            CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_DEVICE_BUSY);
+            if (sequence == 9)
+                CHECK(hw.rptr_reads == start_reads + 1 && hw.stage_delay == start_delay);
+        }
+        hw.rptr = hw.wptr;
+        if (sequence == 4 || sequence == 5) {
+            hw.status |= A650_IRQ_CACHE_FLUSH_TS;
+            CHECK(callbacks.DxgkDdiInterruptRoutine(adapter, 0));
+            const unsigned queued = hw.queued_dpcs;
+            callbacks.DxgkDdiDpcRoutine(adapter);
+            CHECK(hw.notifications == sequence - 1 && hw.queued_dpcs == queued);
+            CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &unmap) == STATUS_DEVICE_BUSY);
+            *hardware_fence = token;
+            hw.fail_sync = TRUE;
+            CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_SUCCESS &&
+                  fence.CurrentFence == sequence + 69 && hw.notifications == sequence - 1);
+            hw.fail_sync = FALSE;
+            if (sequence == 4) {
+                CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_SUCCESS &&
+                      fence.CurrentFence == sequence + 70 && hw.notifications == sequence);
+            } else {
+                hw.status |= A650_IRQ_CACHE_FLUSH_TS;
+                CHECK(callbacks.DxgkDdiInterruptRoutine(adapter, 0) && hw.notifications == sequence);
+            }
+            callbacks.DxgkDdiDpcRoutine(adapter);
+            CHECK(hw.notified_dpcs == sequence);
+            continue;
+        }
+        if (sequence == 6) {
+            *hardware_fence = token;
+            callbacks.DxgkDdiDpcRoutine(adapter);
+            CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_SUCCESS &&
+                  fence.CurrentFence == sequence + 69 && hw.notifications == sequence - 1);
+            CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &unmap) == STATUS_DEVICE_BUSY);
+        }
+        if (sequence == 4097) {
+            CHECK(*hardware_fence == UINT32_MAX);
+            hw.status |= A650_IRQ_CACHE_FLUSH_TS;
+            CHECK(callbacks.DxgkDdiInterruptRoutine(adapter, 0) && hw.notifications == 4096);
+            CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &unmap) == STATUS_DEVICE_BUSY);
+        }
+        *hardware_fence = token;
+        if (sequence != 4097) {
+            hw.status |= A650_IRQ_CACHE_FLUSH_TS;
+            CHECK(callbacks.DxgkDdiInterruptRoutine(adapter, 0));
+        }
+        callbacks.DxgkDdiDpcRoutine(adapter);
+        CHECK(hw.last_id == sequence + 70 && hw.notifications == sequence && hw.notified_dpcs == sequence);
+    }
+
+    CHECK(callbacks.DxgkDdiBuildPagingBuffer(adapter, &unmap) == STATUS_SUCCESS && hw.unmaps == 1);
+    CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_SUCCESS && fence.CurrentFence == 4167);
+    CHECK(((ElishRenderAdapter *)adapter)->queue.gpu.ring.completed_fence == UINT64_C(0x100000000));
+    puts("PASS: 4097 IBs, retry dropped WPTR, IRQ+DPC, 32-bit wrap and unmap without QueryCurrentFence");
+    puts("PASS: RPTR deadline, timeout without ring writes, invalid RPTR, retry same token, busy fast path");
+    puts("PASS: single IRQ, early DPC, sync failure, query recovery, IRQ race, bare fence blocked, wrap retry");
+    CHECK(!MockResolve(&simple_engine, A650_APERTURE_BASE, 24));
+    puts("PASS: ADL offset and lifetime through fence 4167; invalid, scattered and overflowing ADLs rejected");
+    CHECK(MapPages(adapter, &ib_mdl, 0, 1) == STATUS_SUCCESS && hw.maps == 2);
+    submit.SubmissionFenceId = 4168;
+    hw.inline_irq_adapter = adapter;
+    hw.inline_status = A650_IRQ_CP_ERROR | A650_IRQ_CACHE_FLUSH_TS;
+    hw.unreadable_fence = TRUE;
+    CHECK(callbacks.DxgkDdiSubmitCommandVirtual(adapter, &submit) == STATUS_SUCCESS);
+    CHECK(hw.notifications == 4098 && hw.last_type == DXGK_INTERRUPT_DMA_FAULTED &&
+          hw.last_id == 4168 && !hw.mask && hw.doorbells == 4098);
+    puts("PASS: inline completion/fault and late IRQ after unreadable WPTR status preserve ownership");
+    callbacks.DxgkDdiDpcRoutine(adapter);
+    CHECK(callbacks.DxgkDdiQueryCurrentFence(adapter, &fence) == STATUS_IO_DEVICE_ERROR && fence.CurrentFence == 4167);
+    const unsigned before_stop = hw.syncs;
+    hw.fail_stop = A650_ENGINE_SQE;
+    CHECK(callbacks.DxgkDdiStopDevice(adapter) == STATUS_IO_DEVICE_ERROR && hw.stage == A650_ENGINE_SQE);
+    CHECK(mock_fw_live == 1);
+    hw.fail_stop = A650_ENGINE_OFF;
+    CHECK(callbacks.DxgkDdiStopDevice(adapter) == STATUS_SUCCESS && hw.stage == A650_ENGINE_OFF && hw.stops == 11);
+    CHECK(!mock_fw_live);
+    CHECK(!hw.mapped_boot && hw.syncs == before_stop + 1 && !callbacks.DxgkDdiInterruptRoutine(adapter, 0) && !hw.bad_order);
+    CHECK(callbacks.DxgkDdiDestroyContext(submit.hContext) == STATUS_INVALID_HANDLE);
+    CHECK(callbacks.DxgkDdiDestroyDevice(device) == STATUS_INVALID_HANDLE);
+    CHECK(callbacks.DxgkDdiRemoveDevice(adapter) == STATUS_SUCCESS && allocs == frees);
+    CHECK(callbacks.DxgkDdiDestroyContext(submit.hContext) == STATUS_INVALID_HANDLE);
+    puts("PASS: CP fault fails fence 4168, masks IRQ, and permits teardown retry without releasing an active SMMU domain");
+    mock_hardware_port = NULL;
+    dma_ops.release_boot(&dma_ops, &dma);
+    CHECK(!dma_step && !bad_dma_cleanup);
+    return 0;
+}

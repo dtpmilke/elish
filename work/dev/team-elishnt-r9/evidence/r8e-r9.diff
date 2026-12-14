@@ -1,0 +1,172 @@
+Comparing files ..\TEAM-ELISHNT-R8E\SRC\elishnt.c and SRC\ELISHNT.C
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+  428:  
+  429:      ULONG64 NtBase;
+***** SRC\ELISHNT.C
+  428:  
+  429:      PHYSICAL_MEMORY_RANGE RamRanges[32];
+  430:      ULONG RamRangeCount;
+  431:  
+  432:      ULONG64 NtBase;
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 1153:  
+ 1154:  /* Print a callback pointer as an RVA when it points into the qcpep image,
+ 1155:     otherwise as the raw value (requirement: RVA inside the image, raw outside). */
+ 1156:  static VOID SbQcpepPtr(PSB B, PEXT E, ULONG64 V)
+ 1157:  {
+ 1158:      if (V == 0) {
+ 1159:          SbCh(B, '0');
+ 1160:          return;
+ 1161:      }
+ 1162:      if (E->QcpepBase && V >= E->QcpepBase &&
+ 1163:          V - E->QcpepBase < (ULONG64)E->QcpepSize) {
+ 1164:          SbStr(B, "0x");
+ 1165:          SbHex(B, V - E->QcpepBase, 8);
+ 1166:      } else {
+ 1167:          SbStr(B, "raw:0x");
+ 1168:          SbHex(B, V, 16);
+ 1169:      }
+ 1170:  }
+***** SRC\ELISHNT.C
+ 1156:  
+ 1157:  static const char* ClassifyKernelVa(PEXT E, ULONG64 Va)
+ 1158:  {
+ 1159:      PHYSICAL_ADDRESS Pa;
+ 1160:  
+ 1161:      if (Va == 0 || !IsKernelVa(Va)) return "na";
+ 1162:  
+ 1163:      Pa = MmGetPhysicalAddress((PVOID)Va);
+ 1164:      if (Pa.QuadPart == 0 || E->RamRangeCount == 0) return "na";
+ 1165:  
+ 1166:      for (ULONG i = 0; i < E->RamRangeCount; ++i) {
+ 1167:          if (Pa.QuadPart >= E->RamRanges[i].BaseAddress.QuadPart &&
+ 1168:              Pa.QuadPart < E->RamRanges[i].BaseAddress.QuadPart + E->RamRanges[i].NumberOfBytes.QuadPart) {
+ 1169:              return "ram";
+ 1170:          }
+ 1171:      }
+ 1172:      return "mmio";
+ 1173:  }
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 1171:  
+ 1172:  /* Build exactly one "Q=" line.  Returns the length (including '\n').
+***** SRC\ELISHNT.C
+ 1174:  
+ 1175:  /* Print a callback pointer as an RVA when it points into the qcpep image,
+ 1176:     otherwise as the raw value (requirement: RVA inside the image, raw outside). */
+ 1177:  static VOID SbQcpepPtr(PSB B, PEXT E, ULONG64 V)
+ 1178:  {
+ 1179:      if (V == 0) {
+ 1180:          SbCh(B, '0');
+ 1181:          return;
+ 1182:      }
+ 1183:      if (E->QcpepBase && V >= E->QcpepBase &&
+ 1184:          V - E->QcpepBase < (ULONG64)E->QcpepSize) {
+ 1185:          SbStr(B, "0x");
+ 1186:          SbHex(B, V - E->QcpepBase, 8);
+ 1187:      } else {
+ 1188:          SbStr(B, "raw:0x");
+ 1189:          SbHex(B, V, 16);
+ 1190:      }
+ 1191:  }
+ 1192:  
+ 1193:  /* Build exactly one "Q=" line.  Returns the length (including '\n').
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 1329:                  ULONG64 P = 0;
+ 1330:                  UCHAR D[QCPEP_SLEEP_DESC_SIZE];
+ 1331:                  ULONG Type = 0;
+ 1332:                  ULONG J;
+ 1333:  
+***** SRC\ELISHNT.C
+ 1350:                  ULONG64 P = 0;
+ 1351:  
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 1340:                                      QCPEP_SLEEP_DESC_OFF, &P) ||
+ 1341:                      !P || !IsKernelVa(P) ||
+ 1342:                      !SafeReadBytes(P, D, sizeof(D))) {
+ 1343:                      SbStr(&B, "na");
+ 1344:                      ++Bad;
+***** SRC\ELISHNT.C
+ 1358:                                      QCPEP_SLEEP_DESC_OFF, &P) ||
+ 1359:                      !P || !IsKernelVa(P)) {
+ 1360:                      SbStr(&B, "p:0000000000000000,c:na");
+ 1361:                      ++Bad;
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 1346:                  }
+ 1347:                  RtlCopyMemory(&Type, D, sizeof(Type));
+ 1348:                  SbStr(&B, "t");
+ 1349:                  SbU64(&B, Type);
+ 1350:                  SbCh(&B, ':');
+ 1351:                  for (J = 0; J < 16; ++J) SbHex(&B, D[J], 2);
+ 1352:              }
+***** SRC\ELISHNT.C
+ 1363:                  }
+ 1364:                  SbStr(&B, "p:");
+ 1365:                  SbHex(&B, P, 16);
+ 1366:                  SbCh(&B, ',');
+ 1367:                  SbStr(&B, "c:");
+ 1368:                  SbStr(&B, ClassifyKernelVa(E, P));
+ 1369:              }
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 2840:      SbU64(&B, E->Build);
+ 2841:      SbStr(&B, " ver=r8 ubr=");
+ 2842:      SbU64(&B, E->Ubr);
+***** SRC\ELISHNT.C
+ 2857:      SbU64(&B, E->Build);
+ 2858:      SbStr(&B, " ver=r9 ubr=");
+ 2859:      SbU64(&B, E->Ubr);
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 2857:      SbCh(&B, '\n');
+ 2858:      SbStr(&B, "# ntbase=0x");
+***** SRC\ELISHNT.C
+ 2874:      SbCh(&B, '\n');
+ 2875:      SbStr(&B, "# qcpep sleepdesc=ptr-only\n");
+ 2876:      SbStr(&B, "# ntbase=0x");
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 2967:  
+ 2968:      /* Arm before the first kernel-memory read. */
+***** SRC\ELISHNT.C
+ 2985:  
+ 2986:      /* ---- RAM range tracking ---- */
+ 2987:      {
+ 2988:          PPHYSICAL_MEMORY_RANGE Ranges = MmGetPhysicalMemoryRanges();
+ 2989:          E->RamRangeCount = 0;
+ 2990:          if (Ranges) {
+ 2991:              for (ULONG i = 0; i < 32; ++i) {
+ 2992:                  if (Ranges[i].BaseAddress.QuadPart == 0 && Ranges[i].NumberOfBytes.QuadPart == 0)
+ 2993:                      break;
+ 2994:                  E->RamRanges[i] = Ranges[i];
+ 2995:                  E->RamRangeCount++;
+ 2996:              }
+ 2997:              ExFreePool(Ranges);
+ 2998:          }
+ 2999:      }
+ 3000:  
+ 3001:      /* Arm before the first kernel-memory read. */
+*****
+
+***** ..\TEAM-ELISHNT-R8E\SRC\elishnt.c
+ 3122:      E->ParamGuard = 0;
+ 3123:      E->EpochHandle = NULL;
+***** SRC\ELISHNT.C
+ 3155:      E->ParamGuard = 0;
+ 3156:      E->RamRangeCount = 0;
+ 3157:      RtlZeroMemory(E->RamRanges, sizeof(E->RamRanges));
+ 3158:      E->EpochHandle = NULL;
+*****
+

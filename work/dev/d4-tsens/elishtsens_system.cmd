@@ -1,0 +1,62 @@
+@echo off
+rem Helper for INSTALL.md / install.cmd. Runs as SYSTEM via Task Scheduler
+rem (only SYSTEM may write to the Enum branch). Argument: install | uninstall.
+setlocal enabledelayedexpansion
+set "SYS={4D36E97D-E325-11CE-BFC1-08002BE10318}"
+set "CLS=HKLM\SYSTEM\CurrentControlSet\Control\Class\%SYS%"
+set "ENUM=HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\ELISHTSENS\0000"
+set "DONE=%SystemRoot%\Temp\elishtsens_system.done"
+set "DESC=elish TSENS temperature (read-only)"
+
+set "DRV="
+for /f "tokens=2,*" %%a in ('reg query "%ENUM%" /v Driver 2^>nul ^| find "Driver"') do set "DRV=%%b"
+
+if /i "%~1"=="uninstall" goto uninstall
+if defined DRV goto haveidx
+
+set /a N=8999
+:nextidx
+set /a N+=1
+if %N% gtr 9099 (
+    > "%DONE%" echo     ERROR: no free System class instance number
+    exit /b 1
+)
+set "IDX=%N%"
+reg query "%CLS%\%IDX%" >nul 2>&1
+if not errorlevel 1 goto nextidx
+set "DRV=%SYS%\%IDX%"
+
+:haveidx
+for /f "tokens=2 delims=\" %%a in ("%DRV%") do set "IDX=%%a"
+reg add "%CLS%\%IDX%" /v DriverDesc /t REG_SZ /d "%DESC%" /f >nul
+reg add "%CLS%\%IDX%" /v ProviderName /t REG_SZ /d "elish" /f >nul
+reg add "%CLS%\%IDX%" /v DriverVersion /t REG_SZ /d "1.0.0.0" /f >nul
+reg add "%CLS%\%IDX%" /v DriverDate /t REG_SZ /d "11-05-2026" /f >nul
+reg add "%CLS%\%IDX%" /v InfPath /t REG_SZ /d "elishtsens.inf" /f >nul
+reg add "%CLS%\%IDX%" /v InfSection /t REG_SZ /d "elishtsens" /f >nul
+reg add "%CLS%\%IDX%" /v MatchingDeviceId /t REG_SZ /d "ROOT\ELISHTSENS" /f >nul
+
+reg add "%ENUM%" /v HardwareID /t REG_MULTI_SZ /d "ROOT\ELISHTSENS" /f >nul
+reg add "%ENUM%" /v Service /t REG_SZ /d "elishtsens" /f >nul
+reg add "%ENUM%" /v ClassGUID /t REG_SZ /d "%SYS%" /f >nul
+reg add "%ENUM%" /v Class /t REG_SZ /d "System" /f >nul
+reg add "%ENUM%" /v ConfigFlags /t REG_DWORD /d 0 /f >nul
+reg add "%ENUM%" /v Capabilities /t REG_DWORD /d 0 /f >nul
+reg add "%ENUM%" /v DeviceDesc /t REG_SZ /d "%DESC%" /f >nul
+reg add "%ENUM%" /v Mfg /t REG_SZ /d "Xiaomi" /f >nul
+reg add "%ENUM%" /v Driver /t REG_SZ /d "%DRV%" /f >nul
+if errorlevel 1 (
+    > "%DONE%" echo     ERROR: cannot write Enum\ROOT\ELISHTSENS
+    exit /b 1
+)
+
+> "%DONE%" echo     OK: device ROOT\ELISHTSENS\0000, class instance %DRV%
+exit /b 0
+
+:uninstall
+if defined DRV (
+    for /f "tokens=2 delims=\" %%a in ("%DRV%") do reg delete "%CLS%\%%a" /f >nul 2>&1
+)
+reg delete "HKLM\SYSTEM\CurrentControlSet\Enum\ROOT\ELISHTSENS" /f >nul 2>&1
+> "%DONE%" echo     OK: device ROOT\ELISHTSENS removed
+exit /b 0

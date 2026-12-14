@@ -1,0 +1,4 @@
+1	PASS InfVerif /w
+2	PASS InfVerif /h
+43	PASS same ACPI GPU0 model and Lower filter, separate ROOT package, 4 malformed layouts rejected
+45	PASS miniport queries runtime and lower requests grant in ARM64 images

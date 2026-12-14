@@ -1,0 +1,1 @@
+$ErrorActionPreference="Stop"; if ($env:COMPUTERNAME -ne "REDACTED") { throw "Unexpected host" }; New-Item -ItemType File -Path 'C:/Games/elish-context-control-85a141945a4e49adb31524613e39ccf8/start-probe' | Out-Null; 'PROBE_GATE_OPEN'

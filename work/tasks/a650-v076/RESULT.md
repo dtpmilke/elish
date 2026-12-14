@@ -1,0 +1,15 @@
+# A650 v0.7.6 — поставщики MMU1 и PEP0
+
+## Регистрация Windows
+
+[Разбор SYSTEM](../a650-provider/hives3.log#L1) использует Select/Current, Control/DeviceClasses и Enum. В каждом из пяти прочитанных архивов за классом 9833C712 зарегистрирован один экземпляр DEV_2509 REV_0002 с суффиксом 1 и службой qcsmmu. В Parameters/1 обеих служб qciommu и qcsmmu указан один GUID. В [DSDT](../clean-install-20261206/gpu-ssh/live-dsdt.dsl#L67757) это SMMUID, соседний SMMUINTERFACEID нулевой. Сохранённая регистрация подтверждает выбор MMU1 в a650_smmu.c. Она не показывает, включена ли ссылка при следующем StartDevice. Три снимка от 8 декабря могут относиться к одной установке. Архив usb-ssh-repair-20261205g не вошёл в выводы из-за Invalid NK Record ID, regipy тоже не нашёл Select.
+
+У PEP0 со службой qcpep во всех пяти снимках зарегистрированы классы 55BECA03-BA2C-4FBC-9EFC-EE8ECA56F0C7 и 99F8BBDB-5B65-444B-ADBE-5B87EFEDD76C. Оба [встречаются в QCDX, qcpep и qcsmmu](../a650-provider/hives3.log#L37). SHA-256 бинарников проверены по [live.log](../a650-v06/live.log#L27). У похожего 99F8BBDB с окончанием E76C совпал только qcpep. [Полные GUID в исходниках](../a650-provider/verify.log) проверены независимо от сокращений в диагностике.
+
+Для D76C есть [предыдущая привязка к interconnect](../gpu-wddm-from-scratch-20261206/render-only-arm64/qcdx-kd-rev011e/RESULT.md#L34). [Историческое событие 2703](../gpu-wddm-from-scratch-20261206/render-only-arm64/qcdx-kd-rev011e/qcdx-l0-decoded.csv#L6) с C0000001 относится к REV_011E и не устанавливает причину Code 43 REV_0D1E. Там проверялся маршрут к GFX3D_CFG. В [H1MD](../clean-install-20261206/gpu-ssh/live-SSD3.dsl#L228) компонент 1 F0 описывает CX, тактирование и маршрут GFX3D → EBI1. [MMU1._PS0](../clean-install-20261206/gpu-ssh/live-SSD3.dsl#L184) содержит отдельную проверку CX. Никакой из этих фактов не подтверждает включение GX или контракт управления им. Назначение 55BECA03 не установлено.
+
+## Что изменено
+
+В [a650_resource.c](src/a650_resource.c#L29) после проверки MMU1 добавлено перечисление включённых ссылок двух классов с выводом статуса и количества. Ссылки PEP не открываются. Проверка не устанавливает принадлежность конкретной активной ссылки и не меняет статус запуска. До неё нужно пройти проверку ресурсов, DMA и firmware. [Порт](src/a650_resource.c#L76) при успехе обнаружения MMU1 всё ещё возвращает STATUS_NOT_SUPPORTED. Для работы нужны документированные операции владельца CX/GX, отображений GMU и GPU и подтверждение маршрута GFX.
+
+[Тесты](run1.log#L84) проверили 0, 1, 2 ссылки, NULL, ошибку, освобождение и сохранение статуса SMMU. Числа из run1.log получены на модели. [Общий PASS](run1.log#L148) и [ARM64 PASS](build1.log#L149) с /analyze, InfVerif, Inf2Cat, ApiValidator. SHA-256 неподписанного SYS 6FD997F12EB32B2F15CA2475FD69DC3121822467EEBA897FDB9B05BA04D9A1A8. Относительно v0.7.5 изменены только a650_resource.c, mock_a650_windows_io.h, test_wddm_render.c и версия INF. [Команды](../../../docs/COMMANDS.md#L11). Планшет не опрашивали.

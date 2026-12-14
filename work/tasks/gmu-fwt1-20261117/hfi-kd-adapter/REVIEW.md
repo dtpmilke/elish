@@ -1,0 +1,34 @@
+# Independent local review — HFI real KD adapter and deadline
+
+Status: **Local source/build review complete; no outstanding blocking source finding identified in the reviewed revision. Hardware acceptance remains untested.** This review used repository files, temporary filesystem simulations, a newly created unconnected DbgEng instance, and the fixed invented `synthetic-arm64.dmp` only. It did not access a production KD directory, device, live debugger endpoint, or existing debugger session.
+
+## Reviewed behavior
+
+- `native/bridge.cpp:36` obtains actual typed DbgEng processor, execution, kernel connection, current PC, target module metadata, target PE header, timeout opcode, register, and breakpoint facts. It does not parse `bl` or guess parameters. Exact Size4/execute/ARM64/one-shot/enabled fields and the complete owner command are authoritative.
+- `native/hfi_core.hpp:57` compares stable before/checked/after snapshots. Creation is disabled first and enabled last. `native/bridge.cpp:70` and `:71` reacquire and compare the exact typed owner before enable/remove, enforce the native absolute deadline, and refuse foreign replacement. Unrelated breakpoint objects must remain equal.
+- `native/event_tracker.hpp:6` owns a separate same-thread client, preserving the original client's callback registration. Process-pinned callback storage, registration checks, thread/session/base checks and load/unload/session epochs prevent accepting a reused base/timestamp as an unchanged incarnation. Callbacks return `DEBUG_STATUS_NO_CHANGE`; they do not continue, send commands, or install a worker. Running status carries the last native observation; every subsequent mutation verifies the current native epoch.
+- `host_adapter.py:198` pins the actual loaded engine/extension path, hash and engine version, wrapper/debugger PID and start ticks, boot, kernel identity and fresh state. Disk source hashes and target PE/module/opcode facts are separate checks. `runtime_probe.ps1` checks the actual blocked marker and sender tickets. Break admission holds the shared sender queue and rechecks expected runtime identity before requesting break.
+- `host_adapter.py:297` and `:323` verify generation, creation identity and raw file identity around the bounded log read. Sender ACK must be exactly the request's marker as one standalone output line; the single anchored native JSON must match request nonce, operation, owner and assertions. Echoed commands, stale cursors, changed generations, duplicate JSON keys and nonfinite JSON refuse.
+- `host_adapter.py:478` requires native typed hit evidence, exact owner, timeout PC, **STATUS_TIMEOUT 0x102**, absent ID17 and exactly one standalone owner marker after the installation baseline. Absence or a text marker alone cannot prove consumption. The baseline is persisted and restored for a fresh cleanup adapter.
+- `adapter_cli.py:48`, `deadline.py:38` and `host_adapter.py:244` retain the preconstruction monotonic start and a nonextendable 90-second deadline. Installation admission reserves 30 seconds. Context, probes, sends, native clear and cleanup share an absolute budget; cleanup has one eight-second window rather than a new allowance per stage. Explicit late cleanup has at most five seconds, preserves the original deadline and returns HOLD when late.
+- The dedicated entry preset stops at the one-shot entry hook without `g`. The controller waits for a separately issued resume, or removes the owned timeout hook when its wait expires. It never automatically continues, retries installation, rearms, reboots, substitutes another breakpoint kind/Size, or clears a wildcard. Transient pending transport receives read-only polling until the cleanup cutoff; no engine command, break or cleanup competes with it. Pending at that cutoff, or a changed identity after pending clears, yields HOLD.
+
+## Independent verification
+
+1. `python -m unittest discover -s work/tasks/gmu-fwt1-20261117/hfi-kd-adapter -p test_*.py -v`: **48 passed**. Includes the CLI/controller/filesystem-sender path, durable ownership, fresh cleanup recovery, exact receipt/echo rejection, cutoff sharing, late cleanup, admission timing and the entry preset.
+2. `native/build.ps1`: clean independent rebuild succeeded with warnings treated as errors; **30 native core cases passed**. The resulting DLL SHA256 is `9ba65d6376927c99c8df47fffa0fd38fabcaec3dd2f4da4c9dcbb0bd752f2851`.
+3. Native private-client probe: a fresh engine opening the invented dump delivered SessionStatus and Exception callbacks on the owner thread; direct production load/unload/session handlers changed epochs and preserved foreign observations. These direct handler calls are simulations of those events, not live load/unload proof.
+4. Actual compiled DLL export against that invented dump emitted exactly one tagged refusal JSON, refused the nonlive-kernel context and left breakpoint count **0 → 0**.
+5. Independent Python private-client experiment on the exact pinned engine delivered the event to both original and private clients and reported `original_callbacks_unchanged=true`.
+
+## Corrections closed during review
+
+The initial host/native mutation-type mismatch, wrong blocked-marker filename, missing cross-process break serialization, invented base/timestamp incarnation, missing positive hit evidence, weak ACK-marker equality, CLI keyword/double-configuration mismatch, preconstruction timer exclusion, immediate entry-stop cleanup, separate cleanup stage budgets, and premature termination while a separately issued coordinator continue is pending were corrected. The final pending wait accepts only read-only waiting until the cutoff; fresh valid identity and noPending remain mandatory for cleanup. The root review also caught decimal `102` versus hexadecimal `0x102`; native and host acceptance now require `0x102`, with decimal102 rejection coverage.
+
+## Limits retained deliberately
+
+A partial installation that leaves an unmarked or disabled ID17 remains **HOLD** for explicit reconciliation. In particular the clear contract accepts the exact enabled flags0x14 object, not the disabled flags0x10 partial object. The disabled object is not claimed to be an active hardware hook, and the code does not guess ownership to remove it. Pending or uncertain sender outcomes likewise remain HOLD until independently reconciled.
+
+These checks cannot forcibly interrupt an arbitrarily blocked Win32/DbgEng API or guarantee CPU hardware comparator lifetime if the host stalls or fails. Native absolute checks prevent a queued stale installation from newly enabling after its cutoff; late or unconfirmed work cannot be reported as deadline success. The local tests do not certify hardware arming, live kernel paging/IRQL safety, actual one-shot hit ordering, kernel module event delivery under all event filters, or a successful live capture. No live readiness or permission is inferred from this review.
+
+

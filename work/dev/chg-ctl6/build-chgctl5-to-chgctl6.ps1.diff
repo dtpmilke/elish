@@ -1,0 +1,39 @@
+diff --git a/chg-ctl5/src/build-chgctl5.ps1 b/chg-ctl6/src/build-chgctl6.ps1
+index 16f8b31..678d4b9 100644
+--- a/chg-ctl5/src/build-chgctl5.ps1
++++ b/chg-ctl6/src/build-chgctl6.ps1
+@@ -1,10 +1,10 @@
+-# chg-ctl5: native Windows build fallback.
++# chg-ctl6: native Windows build fallback.
+ # WSL in this session is blocked by Wsl/E_ACCESSDENIED, so the same clang/lld flags
+-# as build-chgctl5.sh are used with the Windows LLVM installation and the WDK/SDK
++# as build-chgctl6.sh are used with the Windows LLVM installation and the WDK/SDK
+ # nupkgs from C:\elish-pc\data\share\winsdk. The canonical WSL script remains
+-# build-chgctl5.sh; this script only changes how the toolchain is located.
++# build-chgctl6.sh; this script only changes how the toolchain is located.
+ #
+-# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File .\build-chgctl5.ps1
++# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File .\build-chgctl6.ps1
+ $ErrorActionPreference = 'Stop'
+ 
+ $Root = Split-Path -Parent $PSScriptRoot
+@@ -15,8 +15,8 @@ $W    = Join-Path $Tool 'wdk\c'
+ $S    = Join-Path $Tool 'sdk\c'
+ $V    = '10.0.28000.0'
+ $Log  = Join-Path $Out 'build.log'
+-$Sys  = Join-Path $Out 'elishbat-chgctl5.unsigned.sys'
+-$Map  = Join-Path $Out 'elishbat-chgctl5.map'
++$Sys  = Join-Path $Out 'elishbat-chgctl6.unsigned.sys'
++$Map  = Join-Path $Out 'elishbat-chgctl6.map'
+ $Obj  = Join-Path $Out 'elishbat.obj'
+ 
+ $Clang = 'C:\Program Files\LLVM\bin\clang.exe'
+@@ -119,7 +119,7 @@ $sysHash = (Get-FileHash -LiteralPath $Sys -Algorithm SHA1).Hash.ToLower()
+ $srcHash = (Get-FileHash -LiteralPath (Join-Path $Src 'elishbat.c') -Algorithm SHA1).Hash.ToLower()
+ Add-Content -LiteralPath $Log -Value ("sha1 sys: " + $sysHash)
+ Add-Content -LiteralPath $Log -Value ("sha1 src: " + $srcHash)
+-$sha = "$sysHash  ../out/elishbat-chgctl5.unsigned.sys`n$srcHash  elishbat.c`n"
++$sha = "$sysHash  ../out/elishbat-chgctl6.unsigned.sys`n$srcHash  elishbat.c`n"
+ [IO.File]::WriteAllText((Join-Path $Out 'sha1'), $sha, [Text.Encoding]::ASCII)
+ 
+ Get-Content -LiteralPath $Log

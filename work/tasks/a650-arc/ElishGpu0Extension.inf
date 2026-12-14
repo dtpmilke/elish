@@ -1,0 +1,51 @@
+[Version]
+Signature="$WINDOWS NT$"
+Class=Extension
+ClassGuid={e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId={01a2709e-79a9-7b8b-93f7-13c69d68b624}
+Provider=%ProviderName%
+CatalogFile=ElishGpu0Extension.cat
+DriverVer=12/13/2026,0.7.49.0
+PnpLockdown=1
+
+[Manufacturer]
+%ProviderName%=Models,NTarm64.10.0...26100
+
+[Models.NTarm64.10.0...26100]
+%DeviceDesc%=Install,ACPI\VEN_QCOM&DEV_253A&SUBSYS_MTP08250&REV_0D1E
+
+[Install.NT]
+CopyFiles=DriverCopy
+
+[Install.NT.Services]
+AddService=ElishGpu0Lower,0,LowerService
+
+[Install.NT.Filters]
+AddFilter=ElishGpu0Lower,,LowerPosition
+
+[LowerPosition]
+FilterPosition=Lower
+
+[LowerService]
+DisplayName=%DeviceDesc%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ElishGpu0Lower.sys
+
+[DriverCopy]
+ElishGpu0Lower.sys
+
+[SourceDisksNames]
+1=%DiskName%,,,
+
+[SourceDisksFiles]
+ElishGpu0Lower.sys=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[Strings]
+ProviderName="Elish GPU Project"
+DeviceDesc="Elish GPU0 optional lower filter"
+DiskName="Elish GPU0 extension"

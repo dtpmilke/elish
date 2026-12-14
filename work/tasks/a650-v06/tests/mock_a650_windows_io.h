@@ -1,0 +1,610 @@
+#include "../src/a650_windows_io.h"
+
+#define MOCK_RING_VA UINT64_C(0x220000000)
+#define MOCK_FENCE_VA (MOCK_RING_VA + ELISH_RING_BYTES)
+
+typedef struct MockResourceList {
+    CM_RESOURCE_LIST header;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR extra[13];
+} MockResourceList;
+
+static MockResourceList gpu0_resources;
+
+static UCHAR boot_storage[ELISH_BOOT_DMA_BYTES + PAGE_SIZE];
+static DXGK_ADL boot_adl;
+static int physical_token, adapter_token;
+static unsigned dma_step;
+static unsigned dma_release_mask;
+static unsigned dma_fail_step;
+static BOOLEAN bad_adl;
+static BOOLEAN bad_dma_cleanup;
+
+static NTSTATUS APIENTRY MockCreatePhysical(DXGKARGCB_CREATE_PHYSICAL_MEMORY_OBJECT *args)
+{
+    if (dma_step || args->hAdapter != &mock_pdo || args->Size != ELISH_BOOT_DMA_BYTES ||
+        args->Type != DXGK_PHYSICAL_MEMORY_TYPE_CONTIGUOUS_MEMORY ||
+        args->CacheType != DXGK_MEMORY_CACHING_TYPE_NON_CACHED)
+        return STATUS_INVALID_PARAMETER;
+    if (dma_fail_step == 1)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    dma_step = 1;
+    args->hPhysicalMemoryObject = &physical_token;
+    args->hAdapterMemoryObject = &adapter_token;
+    return STATUS_SUCCESS;
+}
+
+static VOID APIENTRY MockDestroyPhysical(const DXGKARGCB_DESTROY_PHYSICAL_MEMORY_OBJECT *args)
+{
+    if (dma_step != 1 || args->hPhysicalMemoryObject != &physical_token ||
+        args->hAdapterMemoryObject != &adapter_token)
+        bad_dma_cleanup = TRUE;
+    dma_step = 0;
+    dma_release_mask |= 1u;
+}
+
+static NTSTATUS APIENTRY MockMapPhysical(DXGKARGCB_MAP_PHYSICAL_MEMORY *args)
+{
+    if (dma_step != 1 || args->hPhysicalMemoryObject != &physical_token ||
+        args->AccessMode != DXGK_ACCESS_MODE_KERNEL_MODE || args->Offset || args->Size != ELISH_BOOT_DMA_BYTES)
+        return STATUS_INVALID_PARAMETER;
+    if (dma_fail_step == 2)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    dma_step = 2;
+    args->pMappedAddress = boot_storage;
+    args->Offset = PAGE_SIZE;
+    args->Size = sizeof(boot_storage);
+    memset(boot_storage, 0xCC, sizeof(boot_storage));
+    return STATUS_SUCCESS;
+}
+
+static VOID APIENTRY MockUnmapPhysical(const DXGKARGCB_UNMAP_PHYSICAL_MEMORY *args)
+{
+    if (dma_step != 2 || args->hPhysicalMemoryObject != &physical_token ||
+        args->pBaseAddress != boot_storage || args->Size != sizeof(boot_storage))
+        bad_dma_cleanup = TRUE;
+    dma_step = 1;
+    dma_release_mask |= 2u;
+}
+
+static NTSTATUS APIENTRY MockAllocateAdl(DXGKARGCB_ALLOCATE_ADL *args)
+{
+    if (dma_step != 2 || args->hAdapterMemoryObject != &adapter_token ||
+        args->Offset || args->Size != ELISH_BOOT_DMA_BYTES || !args->Flags.RequireContiguous)
+        return STATUS_INVALID_PARAMETER;
+    if (dma_fail_step == 3)
+        return STATUS_INSUFFICIENT_RESOURCES;
+    dma_step = 3;
+    boot_adl.Flags.Value = 0;
+    boot_adl.Flags.Contiguous = !bad_adl;
+    boot_adl.PageCount = ELISH_BOOT_DMA_BYTES / PAGE_SIZE;
+    boot_adl.BasePageNumber = MOCK_RING_VA / PAGE_SIZE;
+    args->pAdl = &boot_adl;
+    return STATUS_SUCCESS;
+}
+
+static VOID APIENTRY MockFreeAdl(const DXGKARGCB_FREE_ADL *args)
+{
+    if (dma_step != 3 || args->hAdapterMemoryObject != &adapter_token || args->pAdl != &boot_adl)
+        bad_dma_cleanup = TRUE;
+    dma_step = 2;
+    dma_release_mask |= 4u;
+}
+
+static void MockConfigureDma(DXGKRNL_INTERFACE *dxgk)
+{
+    dxgk->Size = sizeof(*dxgk);
+    dxgk->Version = DXGKDDI_INTERFACE_VERSION_WDDM2_9;
+    dxgk->DeviceHandle = &mock_pdo;
+    dxgk->DxgkCbCreatePhysicalMemoryObject = MockCreatePhysical;
+    dxgk->DxgkCbDestroyPhysicalMemoryObject = MockDestroyPhysical;
+    dxgk->DxgkCbMapPhysicalMemory = MockMapPhysical;
+    dxgk->DxgkCbUnmapPhysicalMemory = MockUnmapPhysical;
+    dxgk->DxgkCbAllocateAdl = MockAllocateAdl;
+    dxgk->DxgkCbFreeAdl = MockFreeAdl;
+}
+
+static void MockResources(void)
+{
+    CM_PARTIAL_RESOURCE_LIST *part = &gpu0_resources.header.List[0].PartialResourceList;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR *entry = part->PartialDescriptors;
+    gpu0_resources.header.Count = 1;
+    part->Count = 5;
+    entry[0].Type = CmResourceTypeMemory;
+    entry[0].u.Memory.Start.QuadPart = 0x0ae00000;
+    entry[0].u.Memory.Length = 0x140000;
+    entry[1].Type = CmResourceTypeInterrupt;
+    /* A translated vector need not equal the original ACPI GSI 0x14c. */
+    entry[1].u.Interrupt.Vector = 0x80;
+    entry[1].u.Interrupt.Affinity = 1;
+    entry[2].Type = CmResourceTypeMemory;
+    entry[2].u.Memory.Start.QuadPart = 0x03d60000;
+    entry[2].u.Memory.Length = 0x3f000;
+    entry[3].Type = CmResourceTypeMemory;
+    entry[3].u.Memory.Start.QuadPart = 0x03d00000;
+    entry[3].u.Memory.Length = 0x40000;
+    entry[4].Type = CmResourceTypeInterrupt;
+    entry[4].u.Interrupt.Vector = 0x81;
+    entry[4].u.Interrupt.Affinity = 1;
+}
+
+static void MockGpu0Resources(MockResourceList *mock)
+{
+    /* These memory ranges are the ordered SSD3 _CRS entries. Vectors are synthetic. */
+    static const struct { ULONG base; ULONG length; } windows[] = {
+        {0x0ae00000, 0x140000}, {0x088e0000, 0x0f4000}, {0, 0},
+        {0x03d00000, 0x040000}, {0x03d60000, 0x03f000}, {0, 0},
+        {0x0b290000, 0x00ffff}, {0x0b490000, 0x010000}, {0x03d90000, 0x009000},
+        {0x0c200000, 0x00ffff}, {0x03de0000, 0x010000}, {0x0aa00000, 0x200000},
+        {0, 0}, {0, 0},
+    };
+    RtlZeroMemory(mock, sizeof(*mock));
+    mock->header.Count = 1;
+    CM_PARTIAL_RESOURCE_LIST *part = &mock->header.List[0].PartialResourceList;
+    part->Count = RTL_NUMBER_OF(windows);
+    for (ULONG i = 0; i < part->Count; ++i) {
+        CM_PARTIAL_RESOURCE_DESCRIPTOR *entry = &part->PartialDescriptors[i];
+        if (windows[i].length) {
+            entry->Type = CmResourceTypeMemory;
+            entry->u.Memory.Start.QuadPart = windows[i].base;
+            entry->u.Memory.Length = windows[i].length;
+        } else {
+            entry->Type = CmResourceTypeInterrupt;
+            entry->u.Interrupt.Vector = 0x90u + i;
+            entry->u.Interrupt.Level = 7;
+            entry->u.Interrupt.Affinity = 1;
+        }
+    }
+}
+
+static int TestGfxInterruptCandidate(void)
+{
+    MockResourceList mock;
+    ULONG candidate = 0;
+    CHECK(ElishFindA650GfxInterruptCandidate(NULL, &candidate) == STATUS_NOT_SUPPORTED && candidate == MAXULONG);
+    MockGpu0Resources(&mock);
+    CM_PARTIAL_RESOURCE_LIST *part = &mock.header.List[0].PartialResourceList;
+    CM_PARTIAL_RESOURCE_DESCRIPTOR *entry = part->PartialDescriptors;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, NULL) == STATUS_INVALID_PARAMETER);
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_SUCCESS && candidate == 5);
+    entry[5].u.Interrupt.Vector = 0xb0;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_SUCCESS && candidate == 5);
+    --part->Count;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR && candidate == MAXULONG);
+    ++part->Count;
+    ++mock.header.Count;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    --mock.header.Count;
+
+    const CM_PARTIAL_RESOURCE_DESCRIPTOR dp_phy = entry[1];
+    entry[1] = entry[0];
+    entry[0] = dp_phy;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockGpu0Resources(&mock);
+    ++entry[6].u.Memory.Length;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockGpu0Resources(&mock);
+    entry[11].Flags = CM_RESOURCE_MEMORY_READ_ONLY;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockGpu0Resources(&mock);
+    entry[5].Type = CmResourceTypeNull;
+    entry[12].Type = CmResourceTypeNull;
+    entry[13].Type = CmResourceTypeNull;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockGpu0Resources(&mock);
+    entry[5] = entry[2];
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockGpu0Resources(&mock);
+    entry[12].u.Interrupt.Vector = entry[13].u.Interrupt.Vector;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockGpu0Resources(&mock);
+    entry[5].Flags = CM_RESOURCE_INTERRUPT_MESSAGE;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    entry[5].Flags = CM_RESOURCE_INTERRUPT_LATCHED;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    entry[5].Flags = CM_RESOURCE_INTERRUPT_LEVEL_SENSITIVE;
+    entry[5].u.Interrupt.Affinity = 0;
+    CHECK(ElishFindA650GfxInterruptCandidate(&mock.header, &candidate) == STATUS_DEVICE_CONFIGURATION_ERROR);
+
+    puts("PASS: full SSD3 translated shape selects only a GFX candidate; reordered, incomplete and duplicate resources rejected");
+    return 0;
+}
+
+static int TestCpInterrupt(void)
+{
+    MockResourceList raw;
+    ElishA650CpInterrupt cp;
+    MockResources();
+    raw = gpu0_resources;
+    CM_PARTIAL_RESOURCE_LIST *raw_list = &raw.header.List[0].PartialResourceList;
+    CM_PARTIAL_RESOURCE_LIST *mapped = &gpu0_resources.header.List[0].PartialResourceList;
+    raw_list->PartialDescriptors[1].u.Interrupt.Vector = 0x73;
+    raw_list->PartialDescriptors[4].u.Interrupt.Vector = 0x14c;
+    mapped->PartialDescriptors[4].u.Interrupt.Level = 9;
+    mapped->PartialDescriptors[4].u.Interrupt.Affinity = 2;
+    CHECK(ElishFindA650CpInterrupt(NULL, &gpu0_resources.header, &cp) == STATUS_NOT_SUPPORTED);
+    CHECK(ElishFindA650CpInterrupt(&raw.header, &gpu0_resources.header, &cp) == STATUS_SUCCESS);
+    CHECK(cp.descriptor_index == 4 && cp.vector == 0x81 && cp.level == 9 && cp.affinity == 2);
+
+    --mapped->Count;
+    CHECK(ElishFindA650CpInterrupt(&raw.header, &gpu0_resources.header, &cp) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    ++mapped->Count;
+    mapped->PartialDescriptors[4].Flags = CM_RESOURCE_INTERRUPT_MESSAGE;
+    CHECK(ElishFindA650CpInterrupt(&raw.header, &gpu0_resources.header, &cp) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    mapped->PartialDescriptors[4].Flags = 0;
+    mapped->PartialDescriptors[4].u.Interrupt.Affinity = 0;
+    CHECK(ElishFindA650CpInterrupt(&raw.header, &gpu0_resources.header, &cp) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    mapped->PartialDescriptors[4].u.Interrupt.Affinity = 2;
+    raw_list->PartialDescriptors[1].u.Interrupt.Vector = 0x14c;
+    mapped->PartialDescriptors[1].u.Interrupt.Affinity = 2;
+    CHECK(ElishFindA650CpInterrupt(&raw.header, &gpu0_resources.header, &cp) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    raw_list->PartialDescriptors[1].u.Interrupt.Vector = 0x73;
+    raw_list->PartialDescriptors[4].u.Interrupt.Vector = 0xce;
+    CHECK(ElishFindA650CpInterrupt(&raw.header, &gpu0_resources.header, &cp) == STATUS_NOT_FOUND);
+    CHECK(!cp.vector);
+    puts("PASS: CP raw GSI 0x14c resolves only via the paired translated IRQ; missing, duplicate and MSI rejected");
+    return 0;
+}
+
+static int gpu_register_cookie, gmu_register_cookie;
+static unsigned register_maps, register_unmaps;
+static BOOLEAN fail_gmu_map, fail_gpu_unmap;
+static PVOID first_register_unmap;
+
+static NTSTATUS APIENTRY MockMapRegisters(HANDLE adapter, PHYSICAL_ADDRESS address, ULONG length,
+                                          BOOLEAN io_space, BOOLEAN user_mode, MEMORY_CACHING_TYPE cache,
+                                          PVOID *result)
+{
+    ++register_maps;
+    if (adapter != &mock_pdo || io_space || user_mode || cache != MmNonCached)
+        return STATUS_INVALID_PARAMETER;
+    if (address.QuadPart == 0x03d00000 && length == 0x40000) {
+        *result = &gpu_register_cookie;
+        return STATUS_SUCCESS;
+    }
+    if (address.QuadPart == 0x03d60000 && length == 0x3f000) {
+        if (fail_gmu_map)
+            return STATUS_INSUFFICIENT_RESOURCES;
+        *result = &gmu_register_cookie;
+        return STATUS_SUCCESS;
+    }
+    return STATUS_INVALID_PARAMETER;
+}
+
+static NTSTATUS APIENTRY MockUnmapRegisters(HANDLE adapter, PVOID address)
+{
+    if (!register_unmaps++)
+        first_register_unmap = address;
+    if (adapter != &mock_pdo || (address != &gpu_register_cookie && address != &gmu_register_cookie))
+        return STATUS_INVALID_PARAMETER;
+    return fail_gpu_unmap && address == &gpu_register_cookie ? STATUS_IO_DEVICE_ERROR : STATUS_SUCCESS;
+}
+
+static int TestGmuUpload(const ElishA650RegisterOps *ops)
+{
+    static ULONG parent[0x3f000 / sizeof(ULONG)];
+    static uint8_t icache[0x154000];
+    static uint8_t expected_parent[sizeof(parent)];
+    static uint8_t expected_icache[sizeof(icache)];
+    const ElishA650RegisterMaps maps = {NULL, parent};
+    A650GmuFirmwarePlan plan;
+    CHECK(a650_gmu_fw_plan(gmu_fixture, gmu_fixture_bytes, &plan) == 0);
+
+    CHECK(ops->upload_gmu(ops, &maps, icache, sizeof(icache) - 0x1000, &plan) == STATUS_INVALID_IMAGE_FORMAT);
+    CHECK(!memcmp(parent, expected_parent, sizeof(parent)) && !memcmp(icache, expected_icache, sizeof(icache)));
+    CHECK(ops->upload_gmu(ops, &maps, icache, sizeof(icache), &plan) == STATUS_SUCCESS);
+    for (size_t i = 0; i < plan.payload_count; ++i) {
+        const A650GmuFwBlock *block = &plan.payloads[i];
+        uint8_t *destination = expected_icache;
+        if (block->region == A650_GMU_FW_ITCM)
+            destination = expected_parent + 0xd000;
+        if (block->region == A650_GMU_FW_DTCM)
+            destination = expected_parent + 0x11000;
+        memcpy(destination + block->offset, plan.image + block->image_offset, block->bytes);
+    }
+    CHECK(!memcmp(parent, expected_parent, sizeof(parent)) && !memcmp(icache, expected_icache, sizeof(icache)));
+    puts("PASS: A650 upload writes all seven payloads to MMIO/ICACHE fixtures, rejects short ICACHE before any write");
+    return 0;
+}
+
+static int TestRegisterMaps(void)
+{
+    DXGKRNL_INTERFACE dxgk = {0};
+    ElishA650RegisterOps ops;
+    ElishA650RegisterMaps maps = {0};
+    MockResources();
+    dxgk.Size = sizeof(dxgk);
+    dxgk.DeviceHandle = &mock_pdo;
+    dxgk.DxgkCbMapMemory = MockMapRegisters;
+    CHECK(ElishGetA650RegisterOps(&dxgk, &gpu0_resources.header, &ops) == STATUS_NOT_SUPPORTED && !ops.open);
+    dxgk.DxgkCbUnmapMemory = MockUnmapRegisters;
+    CHECK(ElishGetA650RegisterOps(&dxgk, &gpu0_resources.header, &ops) == STATUS_SUCCESS && register_maps == 0);
+    CHECK(TestGmuUpload(&ops) == 0);
+    CHECK(ops.open(&ops, &maps) == STATUS_SUCCESS && register_maps == 2 &&
+          maps.gpu == &gpu_register_cookie && maps.gmu_parent == &gmu_register_cookie);
+    CHECK(ops.open(&ops, &maps) == STATUS_INVALID_DEVICE_STATE && register_maps == 2);
+    CHECK(ops.close(&ops, &maps) == STATUS_SUCCESS && register_unmaps == 2 &&
+          first_register_unmap == &gmu_register_cookie && !maps.gpu && !maps.gmu_parent);
+    CHECK(ops.close(&ops, &maps) == STATUS_SUCCESS && register_unmaps == 2);
+    fail_gmu_map = TRUE;
+    CHECK(ops.open(&ops, &maps) == STATUS_INSUFFICIENT_RESOURCES && register_unmaps == 3 &&
+          !maps.gpu && !maps.gmu_parent);
+    fail_gpu_unmap = TRUE;
+    CHECK(ops.open(&ops, &maps) == STATUS_IO_DEVICE_ERROR && register_unmaps == 4 &&
+          maps.gpu == &gpu_register_cookie && !maps.gmu_parent);
+    fail_gpu_unmap = FALSE;
+    CHECK(ops.close(&ops, &maps) == STATUS_SUCCESS && register_unmaps == 5 && !maps.gpu);
+    puts("PASS: uncached GPU/GMU mappings release in reverse order and retain ownership on cleanup failure");
+    return 0;
+}
+
+static uint8_t gmu_icache[ELISH_GMU_ICACHE_BYTES];
+static ULONG gmu_hfi[0x4000 / sizeof(ULONG)];
+static uint8_t gmu_log[ELISH_GMU_PAGE_BYTES];
+static uint8_t gmu_dummy[ELISH_GMU_PAGE_BYTES];
+static struct {
+    const ULONG *cm3_reset;
+    ULONG active;
+    ULONG fail_map;
+    BOOLEAN fail_sync;
+    BOOLEAN fail_unmap;
+} mock_gmu_domain;
+
+static NTSTATUS MockGmuMap(PVOID context, ULONG iova, SIZE_T length, PVOID *cpu, PVOID *owner)
+{
+    const ULONG addresses[] = {0x4000, 0x60000000, 0x60001000, 0x60005000};
+    const SIZE_T lengths[] = {sizeof(gmu_icache), sizeof(gmu_dummy), sizeof(gmu_hfi), sizeof(gmu_log)};
+    PVOID buffers[] = {gmu_icache, gmu_dummy, gmu_hfi, gmu_log};
+    const ULONG index = mock_gmu_domain.active;
+    if (context != &mock_gmu_domain || *mock_gmu_domain.cm3_reset != 1 || index >= RTL_NUMBER_OF(addresses) ||
+        iova != addresses[index] || length != lengths[index])
+        return STATUS_INVALID_PARAMETER;
+    *cpu = *owner = buffers[index];
+    ++mock_gmu_domain.active;
+    return mock_gmu_domain.fail_map == mock_gmu_domain.active ?
+           STATUS_INSUFFICIENT_RESOURCES : STATUS_SUCCESS;
+}
+
+static NTSTATUS MockGmuSync(PVOID context)
+{
+    if (context != &mock_gmu_domain || *mock_gmu_domain.cm3_reset != 1 ||
+        mock_gmu_domain.active != 4 || gmu_dummy[0] || gmu_log[0])
+        return STATUS_INVALID_DEVICE_STATE;
+    return mock_gmu_domain.fail_sync ? STATUS_IO_TIMEOUT : STATUS_SUCCESS;
+}
+
+static NTSTATUS MockGmuUnmap(PVOID context, PVOID owner)
+{
+    PVOID buffers[] = {gmu_icache, gmu_dummy, gmu_hfi, gmu_log};
+    if (context != &mock_gmu_domain || *mock_gmu_domain.cm3_reset != 1 || !mock_gmu_domain.active ||
+        owner != buffers[mock_gmu_domain.active - 1])
+        return STATUS_INVALID_DEVICE_STATE;
+    if (mock_gmu_domain.fail_unmap)
+        return STATUS_IO_TIMEOUT;
+    --mock_gmu_domain.active;
+    return STATUS_SUCCESS;
+}
+
+static int TestCm3Boot(void)
+{
+    static ULONG parent[0x3f000 / sizeof(ULONG)];
+    ULONG *hfi = gmu_hfi;
+    DXGKRNL_INTERFACE dxgk = {0};
+    ElishA650RegisterOps ops;
+    const ElishA650RegisterMaps maps = {NULL, parent};
+    const ElishA650GmuDomainOps domain_ops = {&mock_gmu_domain, 5, 3, MockGmuMap, MockGmuSync, MockGmuUnmap};
+    ElishA650GmuDomainMemory domain = {0};
+    A650GmuFirmwarePlan plan;
+    MockResources();
+    dxgk.Size = sizeof(dxgk);
+    dxgk.DeviceHandle = &mock_pdo;
+    dxgk.DxgkCbMapMemory = MockMapRegisters;
+    dxgk.DxgkCbUnmapMemory = MockUnmapRegisters;
+    CHECK(ElishGetA650RegisterOps(&dxgk, &gpu0_resources.header, &ops) == STATUS_SUCCESS);
+    CHECK(a650_gmu_fw_plan(gmu_fixture, gmu_fixture_bytes, &plan) == 0);
+
+    mock_gmu_domain.cm3_reset = &parent[0x1e000 / 4];
+    parent[0x1e000 / 4] = 4;
+    parent[0x1e070 / 4] = 0x100;
+    ElishA650GmuDomainOps wrong_domain = domain_ops;
+    wrong_domain.stream_id = 4;
+    wrong_domain.context_bank = 2;
+    CHECK(ops.boot_cm3(&ops, &maps, &wrong_domain, 0x60001000, 0x60005000, &domain, &plan) == STATUS_INVALID_PARAMETER);
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60004000, &domain, &plan) == STATUS_INVALID_PARAMETER);
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60005000, &domain, NULL) == STATUS_INVALID_IMAGE_FORMAT);
+    CHECK(parent[0x1e000 / 4] == 4 && parent[0x1e070 / 4] == 0x100);
+    mock_gmu_domain.fail_map = 3;
+    mock_gmu_domain.fail_unmap = TRUE;
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60005000, &domain, &plan) == STATUS_IO_TIMEOUT);
+    CHECK(domain.count == 3 && mock_gmu_domain.active == 3 && !domain.boot.hfi);
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60005000, &domain, &plan) == STATUS_INVALID_DEVICE_STATE);
+    mock_gmu_domain.fail_unmap = FALSE;
+    CHECK(ops.stop_cm3(&ops, &maps, &domain) == STATUS_SUCCESS && !domain.count && !mock_gmu_domain.active);
+    mock_gmu_domain.fail_map = 0;
+    mock_gmu_domain.fail_sync = TRUE;
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60005000, &domain, &plan) == STATUS_IO_TIMEOUT);
+    CHECK(!domain.count && !mock_gmu_domain.active && !domain.boot.hfi);
+    mock_gmu_domain.fail_sync = FALSE;
+    A650GmuFirmwarePlan invalid_plan = plan;
+    invalid_plan.payload_count = A650_GMU_FW_MAX_BLOCKS + 1u;
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60005000, &domain, &invalid_plan) == STATUS_INVALID_IMAGE_FORMAT);
+    CHECK(!domain.count && !mock_gmu_domain.active && parent[0x1e000 / 4] == 1 && parent[0x1e070 / 4] == 0x100);
+    gmu_dummy[0] = gmu_log[0] = 0xff;
+    CHECK(ops.boot_cm3(&ops, &maps, &domain_ops, 0x60001000, 0x60005000, &domain, &plan) == STATUS_SUCCESS);
+    CHECK(domain.boot.hfi == hfi && domain.boot.icache == gmu_icache && mock_gmu_domain.active == 4);
+    CHECK(parent[0x1e000 / 4] == 0 && parent[0x1e004 / 4] == 2 && !parent[0x1e070 / 4] &&
+          parent[0x1e0b4 / 4] == 0x4052 && parent[0x1e400 / 4] == domain.boot.log_iova &&
+          !parent[0x1e404 / 4] && parent[0x1e610 / 4] == 1 &&
+          parent[0x1e614 / 4] == domain.boot.hfi_iova);
+    CHECK(hfi[0] == 0 && hfi[1] == 168 && hfi[2] == 6 && hfi[3] == 12 && hfi[4] == 3 && hfi[5] == 3);
+    CHECK(hfi[7] == 0x60002000 && hfi[19] == 0x60003000 && hfi[31] == 0x60004000);
+    CHECK(hfi[8] == 0xa00 && hfi[20] == 0xa01 && hfi[32] == 0xa02 && hfi[9] == 1024);
+    CHECK(ops.start_hfi(&maps) == STATUS_SUCCESS && parent[0x1e618 / 4] == 1);
+    hfi[16] = 4;
+    hfi[17] = 1020;
+    const ULONG command[] = {0x0010050a, 1, 2, 3, 4};
+    CHECK(ops.send_hfi(&maps, hfi, command, 5) == STATUS_BUFFER_TOO_SMALL && !parent[0x1e650 / 4]);
+    hfi[16] = 8;
+    CHECK(ops.send_hfi(&maps, hfi, command, 5) == STATUS_SUCCESS && parent[0x1e650 / 4] == 1);
+    CHECK(hfi[17] == 4 && hfi[2044] == command[0] && hfi[1024] == 4 && hfi[1025] == 0xfafafafa);
+
+    hfi[28] = 1020;
+    hfi[29] = 0;
+    hfi[3068] = 0x0005057e;
+    hfi[3069] = command[0];
+    hfi[3070] = 0;
+    hfi[3071] = 3;
+    hfi[2048] = 4;
+    ULONG reply[5], count;
+    CHECK(ops.receive_hfi(hfi, reply, 5, &count) == STATUS_DATA_ERROR && hfi[28] == 1020 && !count);
+    hfi[29] = 4;
+    CHECK(ops.receive_hfi(hfi, reply, 4, &count) == STATUS_BUFFER_TOO_SMALL && hfi[28] == 1020 && !count);
+    CHECK(ops.receive_hfi(hfi, reply, 5, &count) == STATUS_SUCCESS &&
+          count == 5 && hfi[28] == 4 && reply[1] == command[0] && reply[4] == 4);
+    CHECK(ops.receive_hfi(hfi, reply, 5, &count) == STATUS_SUCCESS && !count);
+    const ElishA650RegisterMaps unavailable_maps = {0};
+    CHECK(ops.stop_cm3(&ops, &unavailable_maps, &domain) == STATUS_DEVICE_CONFIGURATION_ERROR && domain.count == 4);
+    CHECK(ops.stop_cm3(&ops, &maps, &domain) == STATUS_SUCCESS && parent[0x1e000 / 4] == 1);
+    CHECK(!domain.count && !mock_gmu_domain.active);
+    CHECK(!domain.boot.icache && !domain.boot.hfi);
+    puts("PASS: GMU domain publishes four synchronized regions, unwinds in reverse and retries retained mappings");
+    puts("PASS: GMU rejects the wrong stream/context bank and retains DMA mappings until reset is confirmed");
+    puts("PASS: CM3 boot validates GMU IOVA, holds reset on upload failure and programs HFI/log before release");
+    puts("PASS: HFI table geometry, bounded command padding and wrapped ACK, no doorbell on full queue");
+    return 0;
+}
+
+static int TestSqeStage(const char *path)
+{
+    static uint8_t image[ELISH_SQE_IMAGE_BYTES + 1];
+    static uint8_t dma[ELISH_SQE_DMA_BYTES + 1];
+    static ULONG gpu[0x40000 / sizeof(ULONG)];
+    FILE *file;
+    CHECK(fopen_s(&file, path, "rb") == 0 && file);
+    const SIZE_T bytes = fread(image, 1, sizeof(image), file);
+    const int complete = feof(file) && !ferror(file);
+    fclose(file);
+    CHECK(complete && bytes == ELISH_SQE_IMAGE_BYTES);
+
+    DXGKRNL_INTERFACE dxgk = {0};
+    ElishA650RegisterOps ops;
+    const ElishA650RegisterMaps maps = {gpu, NULL};
+    const uint64_t address = UINT64_C(0x8000001000);
+    MockResources();
+    dxgk.Size = sizeof(dxgk);
+    dxgk.DeviceHandle = &mock_pdo;
+    dxgk.DxgkCbMapMemory = MockMapRegisters;
+    dxgk.DxgkCbUnmapMemory = MockUnmapRegisters;
+    CHECK(ElishGetA650RegisterOps(&dxgk, &gpu0_resources.header, &ops) == STATUS_SUCCESS);
+    gpu[0x808] = 3;
+    memset(dma, 0xab, sizeof(dma));
+    CHECK(ops.stage_sqe(&ops, &maps, dma, sizeof(dma), address + 1, image, bytes) ==
+          STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(ops.stage_sqe(&ops, &maps, dma, sizeof(dma), address, image, bytes - 1) ==
+          STATUS_INVALID_IMAGE_FORMAT);
+    CHECK(dma[0] == 0xab && !gpu[0x830] && !gpu[0x831]);
+    CHECK(ops.stage_sqe(&ops, &maps, dma, sizeof(dma), address, image, bytes) == STATUS_SUCCESS);
+    CHECK(gpu[0x830] == 0x1000 && gpu[0x831] == 0x80 && gpu[0x808] == 3);
+    CHECK(!memcmp(dma, image + sizeof(ULONG), bytes - sizeof(ULONG)));
+    for (size_t i = bytes - sizeof(ULONG); i < ELISH_SQE_DMA_BYTES; ++i)
+        CHECK(!dma[i]);
+    CHECK(dma[ELISH_SQE_DMA_BYTES] == 0xab);
+    puts("PASS: SQE payload strips the container word, clears mapped padding and programs both base registers with CP halted");
+    return 0;
+}
+
+static int TestWindowsIo(const char *sqe_path)
+{
+    ElishA650Resources resources;
+    ElishA650DmaOps ops;
+    ElishBootDma dma = {0};
+    DXGKRNL_INTERFACE dxgk = {0};
+    DXGK_DEVICE_INFO info = {0};
+    A650HardwarePort port = {0};
+    ElishA650DriverFirmware fw_owner = {0};
+
+    CHECK(TestCpInterrupt() == 0);
+    CHECK(TestGfxInterruptCandidate() == 0);
+    CHECK(TestRegisterMaps() == 0);
+    CHECK(TestCm3Boot() == 0);
+    CHECK(TestSqeStage(sqe_path) == 0);
+    MockResources();
+    info.PhysicalDeviceObject = &mock_pdo;
+    info.TranslatedResourceList = &gpu0_resources.header;
+    CHECK(ElishFindA650Resources(info.TranslatedResourceList, &resources) == STATUS_SUCCESS);
+    CHECK(resources.gpu_base.QuadPart == 0x03d00000 && resources.gpu_length == 0x40000 &&
+          resources.gmu_base.QuadPart == 0x03d6a000 && resources.gmu_length == 0x30000 &&
+          resources.interrupt_count == 2);
+    ULONG gmu_offset = 0;
+    CHECK(ElishA650GmuOffset(&resources, A650_GMU_DTCM_FW_VERSION, &gmu_offset) == STATUS_SUCCESS && gmu_offset == 0xafe0);
+    CHECK(ElishA650GmuOffset(&resources, A650_GMU_CM3_FW_INIT_RESULT, &gmu_offset) == STATUS_SUCCESS && gmu_offset == 0x14070);
+    CHECK(ElishA650GmuOffset(&resources, A650_GMU_HFI_CTRL_STATUS, &gmu_offset) == STATUS_SUCCESS && gmu_offset == 0x14600);
+    CHECK(ElishA650GmuOffset(&resources, (A650GmuRegister)3, &gmu_offset) == STATUS_INVALID_PARAMETER);
+    resources.gmu_length = 0x14603;
+    CHECK(ElishA650GmuOffset(&resources, A650_GMU_HFI_CTRL_STATUS, &gmu_offset) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CM_PARTIAL_RESOURCE_DESCRIPTOR *entry = gpu0_resources.header.List[0].PartialResourceList.PartialDescriptors;
+    entry[2].u.Memory.Start.QuadPart = 0x02c60000;
+    CHECK(ElishFindA650Resources(info.TranslatedResourceList, &resources) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    entry[2].u.Memory.Start.QuadPart = 0x03d60000;
+    entry[2].u.Memory.Length = 0x10000;
+    CHECK(ElishFindA650Resources(info.TranslatedResourceList, &resources) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    entry[2].u.Memory.Length = 0x3f000;
+    entry[4] = entry[3];
+    CHECK(ElishFindA650Resources(info.TranslatedResourceList, &resources) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    MockResources();
+    entry[1].Flags = CM_RESOURCE_INTERRUPT_MESSAGE;
+    entry[4].Flags = CM_RESOURCE_INTERRUPT_LATCHED;
+    CHECK(ElishFindA650Resources(info.TranslatedResourceList, &resources) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    entry[1].Flags = 0;
+    entry[4].Flags = 0;
+
+    CHECK(ElishGetA650DmaOps(&dxgk, &ops) == STATUS_NOT_SUPPORTED && !ops.allocate_boot);
+    MockConfigureDma(&dxgk);
+    dxgk.Version = DXGKDDI_INTERFACE_VERSION_WDDM2_0;
+    CHECK(ElishGetA650DmaOps(&dxgk, &ops) == STATUS_NOT_SUPPORTED && !ops.allocate_boot);
+    MockConfigureDma(&dxgk);
+    dxgk.Size = FIELD_OFFSET(DXGKRNL_INTERFACE, DxgkCbFreeAdl);
+    CHECK(ElishGetA650DmaOps(&dxgk, &ops) == STATUS_NOT_SUPPORTED && !ops.allocate_boot);
+    MockConfigureDma(&dxgk);
+    CHECK(ElishGetA650DmaOps(&dxgk, &ops) == STATUS_SUCCESS);
+    dxgk.DxgkCbMapMemory = MockMapRegisters;
+    dxgk.DxgkCbUnmapMemory = MockUnmapRegisters;
+    const unsigned maps_before_preflight = register_maps;
+    CHECK(RealAcquireA650Port(NULL, &info, &dxgk, &port, &fw_owner) == STATUS_DEVICE_CONFIGURATION_ERROR && !dma_step && !port.start);
+    MockGpu0Resources(&gpu0_resources);
+    mock_driver_firmware_status = STATUS_INVALID_IMAGE_FORMAT;
+    CHECK(RealAcquireA650Port(NULL, &info, &dxgk, &port, &fw_owner) == STATUS_INVALID_IMAGE_FORMAT && !dma_step && !port.start);
+    mock_driver_firmware_status = STATUS_SUCCESS;
+    mock_smmu_probe_status = STATUS_NO_SUCH_DEVICE;
+    CHECK(RealAcquireA650Port(NULL, &info, &dxgk, &port, &fw_owner) == STATUS_NO_SUCH_DEVICE && !dma_step && !port.start);
+    mock_smmu_probe_status = STATUS_SUCCESS;
+    CHECK(RealAcquireA650Port(NULL, &info, &dxgk, &port, &fw_owner) == STATUS_NOT_SUPPORTED && !dma_step && !port.start);
+    CHECK(mock_fw_acquires == 3 && mock_fw_releases == 2 && !mock_fw_live);
+    CHECK(register_maps == maps_before_preflight);
+    puts("PASS: translated GPU/GMU windows checked, old/short/duplicate ranges rejected, native hardware still gated");
+
+    for (unsigned step = 1; step <= 3; ++step) {
+        dma_fail_step = step;
+        dma_release_mask = 0;
+        CHECK(ops.allocate_boot(&ops, &dma) == STATUS_INSUFFICIENT_RESOURCES);
+        CHECK(!dma_step && !dma.physical_object && !bad_dma_cleanup &&
+              dma_release_mask == ((1u << (step - 1)) - 1u));
+    }
+    dma_fail_step = 0;
+    bad_adl = TRUE;
+    dma_release_mask = 0;
+    CHECK(ops.allocate_boot(&ops, &dma) == STATUS_DEVICE_CONFIGURATION_ERROR);
+    CHECK(!dma_step && dma_release_mask == 7 && !dma.physical_object && !bad_dma_cleanup);
+    bad_adl = FALSE;
+
+    CHECK(ops.allocate_boot(&ops, &dma) == STATUS_SUCCESS);
+    CHECK(dma.ring_cpu == (uint32_t *)(boot_storage + PAGE_SIZE) &&
+          dma.fence_cpu == (uint32_t *)(boot_storage + PAGE_SIZE + ELISH_RING_BYTES) &&
+          dma.ring_logical == MOCK_RING_VA && dma.fence_logical == MOCK_FENCE_VA);
+    CHECK(boot_storage[PAGE_SIZE - 1] == 0xCC && dma.ring_cpu[0] == 0 && *dma.fence_cpu == 0);
+    CHECK(ops.allocate_boot(&ops, &dma) == STATUS_INVALID_DEVICE_STATE);
+    dma_release_mask = 0;
+    ops.release_boot(&ops, &dma);
+    CHECK(!dma_step && dma_release_mask == 7 && !dma.physical_object && !bad_dma_cleanup);
+    puts("PASS: Dxgkrnl DMA allocation -> CPU mapping + ADL addresses; failure rollback and release");
+    return 0;
+}

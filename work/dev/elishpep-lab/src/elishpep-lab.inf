@@ -1,0 +1,76 @@
+; elishpep-lab.inf - experimental PEP / LPI library for Xiaomi elish (SM8250).
+;
+; TWO MODES (Parameters\RegisterAsPep):
+;   0 (default) - load safely next to qcpep, do NOT register as a PEP;
+;                 counters/IOCTL only. This is "library mode".
+;   1           - call PoFxRegisterPlugin and try to become a second PEP.
+;                 This is NOT a supported PPM/LPI coexistence scenario;
+;                 experiment under kd only, see REPORT.md.
+;
+; Install/signing is the coordinator's job. This INF does not create a .cat.
+;
+; WARNING: StartType=0 + Core Platform Extensions is intentional: a second
+; PEP must register before PPM initialization. With RegisterAsPep=1 it may
+; steal PPM from qcpep and break DRIPS/devices. Do not install on a working
+; boot without a backup and kd.
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4D36E97D-E325-11CE-BFC1-08002BE10318}
+Provider    = %Prov%
+DriverVer   = 11/06/2026,0.1.0.0
+CatalogFile = elishpeplab.cat
+PnpLockDown = 1
+
+[Manufacturer]
+%Prov% = Std,NTarm64
+
+[Std.NTarm64]
+%ElishPepLab.DeviceDesc% = ElishPepLab, Root\ElishPepLab
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %ElishPepLab.DeviceDesc%
+
+[SourceDisksFiles]
+elishpeplab.sys = 1
+
+[ElishPepLab.NT]
+CopyFiles = ElishPepLab.Copy
+
+[ElishPepLab.Copy]
+elishpeplab.sys
+
+[ElishPepLab.NT.HW]
+AddReg = ElishPepLab.Hw
+
+[ElishPepLab.Hw]
+HKR,,DeviceCharacteristics,0x10001,0x0100
+HKR,,Security,,"D:P(A;;GA;;;BA)(A;;GA;;;SY)"
+
+[ElishPepLab.NT.Services]
+AddService = elishpeplab,0x00000002,ElishPepLab.Service
+
+[ElishPepLab.Service]
+DisplayName    = %ElishPepLab.SvcDesc%
+ServiceType    = 1
+StartType      = 0
+ErrorControl   = 1
+ServiceBinary  = %13%\elishpeplab.sys
+LoadOrderGroup = Core Platform Extensions
+AddReg         = ElishPepLab.ServiceParams
+
+[ElishPepLab.ServiceParams]
+HKR, Parameters, RegisterAsPep,     0x00010001, 0
+HKR, Parameters, OverrideLpiStates, 0x00010001, 0
+HKR, Parameters, PreExecuteStatus,  0x00010001, 0
+HKR, Parameters, RegistrySnapshot,  0x00010001, 1
+HKR, Parameters, VerboseDebug,      0x00010001, 1
+
+[Strings]
+Prov = "elish"
+ElishPepLab.DeviceDesc = "elish PEP LPI lab (SM8250, experimental)"
+ElishPepLab.SvcDesc = "elish PEP LPI lab"

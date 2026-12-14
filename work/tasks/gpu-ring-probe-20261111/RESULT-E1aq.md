@@ -1,0 +1,6 @@
+# E1aq (2026-11-12 ~21:50): p1c восстановлен (apply/rollback-p1d.ps1), образ pep12c, preset-e1aq: 0x2b4584 mov w2,#0 -> #1 (SET_SECURE_MODE 1+WFI), 0x2b4588 не трогаем
+- [факт] 0x2b4584 = 52800022 в памяти; IDLE-RET w0=1 lr=qcdx+0x2b45dc (штатное ожидание ПРОШЛО), SA-DDI-RET w0=0: **StartDevice = 0** с SECURE_MODE 1. Значит CP и сам пакет+WFI живы; зависает именно выход из secure (SECURE_MODE 0), т.е. вопрос ZAP/secure-состояния (причины 1–3 разведчика, не SQE).
+- [факт] Дальше пошли PoFx (CtlReq оба rc=0), топология, ДО пользовательского D3D11: в стеке qcdx11arm64xum8250!PresentMetadata → d3d11 CDevice::EscapeCB (CHECKMULTIPLANEOVERLAYSUPPORT3) → dxgkrnl!DxgkEscape → DdiEscape → qcdxkm8250+0x298380 → **qcdxkm8250+0x2adc48 `ldr w8,[x15]`, x15=[ctx+0x14b0]=NULL → BSOD 0x3B c0000005**.
+- [факт] [ctx+0x14b0] — та самая таблица A/B (chip id 0x65a001 не знает селектор 0x2bafc8; notes «Офлайн 0x65a001»). Раньше NULL не был фатален, т.к. до DdiEscape не доходили (TDR случался раньше).
+- Следующее: (1) таблица для [ctx+0x14b0] — выбрать A/B/chip id обоснованно (work/tasks/gpu-65a001-dispatch/RESULT.md, keys13-14), (2) выход из secure: ZAP/другой ZAP/порядок. Планшет в target_fatal (0x3B).
+- Лог E1aq-arm.log; fatal-файл kd не создался (анализ завис на символах) — стек снят вручную `.cxr fffffe81a08a98a0; kn`.
