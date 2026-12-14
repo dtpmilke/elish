@@ -1,14 +1,26 @@
 name: Elish provider ARM64
 on:
   push:
-    branches: [feat/elish-board-provider]
+    branches: [feat/elish-board-provider, feat/elish-provider-ci]
     paths:
       - '.github/workflows/elish-provider.yml'
       - 'work/tasks/a650-board-link/src/**'
-      - 'work/tasks/a650-board-link/tests/check-provider.ps1'
+      - 'work/tasks/a650-board-link/tests/**'
+      - 'work/tasks/a650-board-link/build-offline.ps1'
 permissions:
   contents: read
 jobs:
+  provider-host:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: work/tasks/a650-board-link
+      - name: Test provider and DMA admission with and without ASan and UBSan
+        working-directory: work/tasks/a650-board-link
+        run: bash tests/run-provider.sh
   compile:
     runs-on: windows-2022
     timeout-minutes: 15

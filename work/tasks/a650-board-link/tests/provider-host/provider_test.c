@@ -62,6 +62,8 @@ static void transactions(const ElishBoardResources *r) {
     assert(d.submit(d.context,1,800)==ELISH_RPMH_BUSY);
     cfg=0; bits=3;
     assert(d.submit(d.context,1,800)==ELISH_RPMH_BUSY);
+    cfg=2; /* A matching mask for another config request is insufficient. */
+    assert(d.submit(d.context,1,800)==ELISH_RPMH_BUSY && !submits);
     cfg=1; timeout=1;
     assert(d.submit(d.context,1,800)==ELISH_RPMH_BUSY && !submits);
     timeout=0;
@@ -69,14 +71,19 @@ static void transactions(const ElishBoardResources *r) {
     assert(d.read_ack(d.context,1,&key,&peak) && l->armed);
     assert(d.submit(d.context,1,800)==ELISH_RPMH_BUSY && submits==1);
     assert(elish_ddr_close_locked(&bridge));
+    issued=2; demand=800;
+    assert(d.read_ack(d.context,1,&key,&peak) && l->armed && !l->gpu_confirmed);
     issued=1; demand=799;
     assert(d.read_ack(d.context,1,&key,&peak) && l->armed);
     demand=800;
     assert(!d.read_ack(d.context,1,&key,&peak) && key==1 && peak==800);
+    assert(!l->armed && l->gpu_confirmed==1 && submits==1);
     timeout=1; assert(d.read_ack(d.context,1,&key,&peak)); timeout=0;
     assert(!d.submit(d.context,2,0) && submits==2);
     assert(d.read_ack(d.context,1,&key,&peak));
-    issued=2; demand=0;
+    demand=0; /* Stale key cannot acknowledge release even at zero peak. */
+    assert(d.read_ack(d.context,1,&key,&peak) && l->armed && l->gpu_confirmed==1);
+    issued=2;
     assert(!d.read_ack(d.context,1,&key,&peak) && !peak);
     assert(!s->submit(s->context,2,FALSE) && configSubmits==2);
     cfg=2; bits=0;
