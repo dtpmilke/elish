@@ -583,18 +583,23 @@ NTSTATUS ElishUnlinkBoard(ElishBoardLink *link)
 NTSTATUS ElishFetchBoardGrant(ElishBoardLink *link,PDEVICE_OBJECT pdo,PDEVICE_OBJECT lower,
     BOOLEAN existing,ElishQueryLower query,ElishGrantInterface *out)
 {
+    if (link) RtlZeroMemory(&link->trace,sizeof(link->trace));
     if (!link || !pdo || !lower || !query || !out || KeGetCurrentIrql()!=PASSIVE_LEVEL ||
         link->board.online || link->board.removed) return STATUS_INVALID_DEVICE_STATE;
     RtlZeroMemory(out,sizeof(*out));
     if (!link->board.resources) {
         NTSTATUS direct=query(lower,&ElishGrantGuid,ELISH_GRANT_VERSION,
                               (USHORT)sizeof(*out),&out->header);
+        link->trace.directQueried=TRUE;
+        link->trace.direct=direct;
         if (direct!=STATUS_NOT_SUPPORTED || existing) return direct;
         RtlZeroMemory(out,sizeof(*out));
     }
     ElishBoardInput input={0};
     NTSTATUS status=query(lower,&ElishBoardInputGuid,ELISH_BOARD_INPUT_VERSION,
                           (USHORT)sizeof(input),&input.header);
+    link->trace.inputQueried=TRUE;
+    link->trace.input=status;
     if (status!=STATUS_SUCCESS) return NT_SUCCESS(status) ? STATUS_INVALID_DEVICE_STATE : status;
     INTERFACE h=input.header;
     const ElishBoardResources *r=input.resources;
@@ -615,6 +620,8 @@ NTSTATUS ElishFetchBoardGrant(ElishBoardLink *link,PDEVICE_OBJECT pdo,PDEVICE_OB
             event.MajorFunction=IRP_MJ_PNP;
             event.MinorFunction=IRP_MN_START_DEVICE;
             status=ElishBoardPnpLocked(&link->board,pdo,&event,r);
+            link->trace.startCalled=TRUE;
+            link->trace.start=status;
             if (status==STATUS_SUCCESS) {
                 if (!link->pin.InterfaceDereference) {
                     link->pin=h;
@@ -626,6 +633,8 @@ NTSTATUS ElishFetchBoardGrant(ElishBoardLink *link,PDEVICE_OBJECT pdo,PDEVICE_OB
                 event.Parameters.QueryInterface.Size=(USHORT)sizeof(*out);
                 event.Parameters.QueryInterface.Interface=&out->header;
                 status=ElishBoardPnpLocked(&link->board,pdo,&event,NULL);
+                link->trace.grantQueried=TRUE;
+                link->trace.grant=status;
                 if (status!=STATUS_SUCCESS) ElishBlockBoard(link,FALSE);
             }
             lock.leave(lock.context);

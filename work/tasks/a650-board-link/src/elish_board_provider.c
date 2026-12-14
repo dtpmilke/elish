@@ -61,6 +61,11 @@ _Use_decl_annotations_
 static VOID RetireProvider(PDEVICE_OBJECT device,PVOID context)
 {
     ElishBoardProvider *p=context;
+    if (!p || !p->client || !p->cleanup || device!=p->device) {
+        DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
+                   "ELISH_PROVIDER invalid retirement context, retaining resources\n");
+        return;
+    }
     INTERFACE pin=p->client->lifetime;
     IoFreeWorkItem(p->cleanup);
     /* Only a broken upper lifetime contract can strand a claim after

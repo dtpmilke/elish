@@ -83,7 +83,15 @@ static NTSTATUS QueryLower(PDEVICE_OBJECT lower,const GUID *id,USHORT version,US
 static NTSTATUS FetchGrant(PDEVICE_OBJECT device,ElishGrantInterface *lease)
 {
     Gpu0Filter *f=device->DeviceExtension;
-    return ElishFetchBoardGrant(&f->link,f->pdo,f->lower,f->gpu.owner.ready,QueryLower,lease);
+    ElishBoardLink *l=&f->link;
+    NTSTATUS rc=ElishFetchBoardGrant(l,f->pdo,f->lower,f->gpu.owner.ready,QueryLower,lease);
+    DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
+        "ELISH_GPU0 fetch direct=%u/%08lx input=%u/%08lx board=%u/%08lx grant=%u/%08lx rc=%08lx\n",
+        (unsigned)l->trace.directQueried,(ULONG)l->trace.direct,
+        (unsigned)l->trace.inputQueried,(ULONG)l->trace.input,
+        (unsigned)l->trace.startCalled,(ULONG)l->trace.start,
+        (unsigned)l->trace.grantQueried,(ULONG)l->trace.grant,(ULONG)rc);
+    return rc;
 }
 
 static NTSTATUS CompleteLocal(PIRP irp,NTSTATUS status)
@@ -105,6 +113,7 @@ static NTSTATUS DispatchFilter(PDEVICE_OBJECT device,PIRP irp)
     if (s->MajorFunction==IRP_MJ_PNP) {
         switch (s->MinorFunction) {
         case IRP_MN_START_DEVICE:
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,"ELISH_GPU0 START begin\n");
             if (!IoForwardIrpSynchronously(lower,irp)) status=STATUS_INSUFFICIENT_RESOURCES;
             else {
                 status=irp->IoStatus.Status;
@@ -122,6 +131,8 @@ static NTSTATUS DispatchFilter(PDEVICE_OBJECT device,PIRP irp)
                     }
                 }
             }
+            DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
+                       "ELISH_GPU0 START final=%08lx online=%ld\n",(ULONG)status,f->gpu.online);
             IoReleaseRemoveLock(&f->lock,irp);
             return CompleteLocal(irp,status);
         case IRP_MN_QUERY_INTERFACE:

@@ -58,7 +58,7 @@ jobs:
           apss.exe || exit /b 1
           cl %FLAGS% tests\test_mmu1.c src\a650_gmu_domain.c /Fe:mmu.exe || exit /b 1
           mmu.exe || exit /b 1
-          cl %FLAGS% tests\test_pt.c src\a650_gmu_domain.c /Fe:pt.exe || exit /b 1
+          cl %FLAGS% tests\test_pt.c src\a650_gmu_domain.c src\ddr_owner.c src\rpmh_boot.c /Fe:pt.exe || exit /b 1
           pt.exe || exit /b 1
           pt.exe direct || exit /b 1
           pt.exe direct ranges || exit /b 1

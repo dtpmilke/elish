@@ -457,6 +457,7 @@ static NTSTATUS BusQuery(PDEVICE_OBJECT lower,const GUID *id,USHORT version,USHO
     BusRef(&busInput);
     return STATUS_SUCCESS;
 }
+#include "provider_link.h"
 int main(int argc,char **argv)
 {
     (void)argv;
@@ -507,10 +508,12 @@ int main(int argc,char **argv)
     busFault=7;
     VCHECK(!ElishFetchBoardGrant(&local,fakeMmu,fakeMmu,FALSE,BusQuery,&grantView));
     VCHECK(grantView.grant==r.grant && busRefs==1 && !busQueries && !device->resources);
+    VCHECK(local.trace.directQueried && !local.trace.direct && !local.trace.inputQueried);
     grantView.header.InterfaceDereference(grantView.header.Context);
     for (busFault=1;busFault<=6;++busFault) {
         VCHECK(ElishFetchBoardGrant(&local,fakeMmu,fakeMmu,FALSE,BusQuery,&grantView)!=STATUS_SUCCESS);
         VCHECK(!busRefs && !source->refs && !device->online && !locked && !bad && busQueries==busFault-1);
+        VCHECK(local.trace.directQueried && local.trace.inputQueried==(busFault!=1) && !local.trace.startCalled);
     }
     busFault=0;
     VCHECK(ElishFetchBoardGrant(&local,fakeMmu+1,fakeMmu,FALSE,BusQuery,&grantView)==STATUS_DEVICE_CONFIGURATION_ERROR);
@@ -698,6 +701,7 @@ finish:
     VCHECK(!ElishUnlinkBoard(&local) && !busRefs && !bad && !locked);
     puts("PASS lower input -> local grant v5 -> MMU1 -> six mappings, owner change refused, final drop outside lock");
     puts("PASS direct v5 takes precedence, raw input without nonblocking REMOVE rejected");
+    VCHECK(!LinkedProvider(&grant,&binding,&owner));
     if (argc==1) puts("PASS: six MDLs, assigned log/HFI, missing flush ACK, ambiguous detach, close retry, no double unbind, clean drain");
     return 0;
 }

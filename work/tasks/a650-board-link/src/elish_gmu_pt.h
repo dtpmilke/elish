@@ -156,6 +156,12 @@ typedef struct ElishBoardInput {
 typedef struct ElishBoardLink {
     ElishBoardPnp board;
     INTERFACE pin;
+    /* Serialized PnP diagnostic only. A zero status is meaningful only
+       for a stage actually reached during this fetch. */
+    struct {
+        BOOLEAN directQueried,inputQueried,startCalled,grantQueried;
+        NTSTATUS direct,input,start,grant;
+    } trace;
 } ElishBoardLink;
 typedef NTSTATUS (*ElishQueryLower)(PDEVICE_OBJECT,const GUID *,USHORT,USHORT,PINTERFACE);
 NTSTATUS ElishFetchBoardGrant(ElishBoardLink *,PDEVICE_OBJECT,PDEVICE_OBJECT,
