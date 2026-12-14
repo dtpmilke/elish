@@ -35,3 +35,19 @@ jobs:
         run: |
           call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=arm64 -host_arch=x64 || exit /b 1
           powershell -NoProfile -File work\tasks\a650-board-link\tests\check-provider.ps1 -Kit "%RUNNER_TEMP%\kit"
+      - name: Test APSS, MMU1 and page tables on Windows x64
+        shell: cmd
+        working-directory: work/tasks/a650-board-link
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64 || exit /b 1
+          set "INC=%RUNNER_TEMP%\kit\Include\10.0.26100.0"
+          set FLAGS=/nologo /std:c11 /W4 /WX /D_AMD64_ /external:W0 /external:I"%INC%\km" /external:I"%INC%\shared" /external:I"%INC%\um"
+          cl %FLAGS% tests\test_apss_wdk.c src\rpmh_boot.c src\ddr_owner.c /Fe:apss.exe || exit /b 1
+          apss.exe || exit /b 1
+          cl %FLAGS% tests\test_mmu1.c src\a650_gmu_domain.c /Fe:mmu.exe || exit /b 1
+          mmu.exe || exit /b 1
+          cl %FLAGS% tests\test_pt.c src\a650_gmu_domain.c /Fe:pt.exe || exit /b 1
+          pt.exe || exit /b 1
+          pt.exe direct || exit /b 1
+          pt.exe direct ranges || exit /b 1
+          pt.exe direct ranges completion || exit /b 1
