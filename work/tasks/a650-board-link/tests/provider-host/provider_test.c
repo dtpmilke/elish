@@ -78,13 +78,21 @@ static void transactions(const ElishBoardResources *r) {
     demand=800;
     assert(!d.read_ack(d.context,1,&key,&peak) && key==1 && peak==800);
     assert(!l->armed && l->gpu_confirmed==1 && submits==1);
+    assert(s->submit(s->context,2,FALSE)==ELISH_RPMH_BUSY && configSubmits==1);
     timeout=1; assert(d.read_ack(d.context,1,&key,&peak)); timeout=0;
     assert(!d.submit(d.context,2,0) && submits==2);
     assert(d.read_ack(d.context,1,&key,&peak));
     demand=0; /* Stale key cannot acknowledge release even at zero peak. */
+    assert(s->submit(s->context,2,FALSE)==ELISH_RPMH_BUSY && configSubmits==1);
     assert(d.read_ack(d.context,1,&key,&peak) && l->armed && l->gpu_confirmed==1);
     issued=2;
     assert(!d.read_ack(d.context,1,&key,&peak) && !peak);
+    issued=1;
+    assert(s->submit(s->context,2,FALSE)==ELISH_RPMH_BUSY && configSubmits==1);
+    issued=2;
+    timeout=1;
+    assert(s->submit(s->context,2,FALSE)==ELISH_RPMH_BUSY && configSubmits==1);
+    timeout=0;
     assert(!s->submit(s->context,2,FALSE) && configSubmits==2);
     cfg=2; bits=0;
     l->config_owner=NULL;
@@ -116,7 +124,7 @@ int main(void) {
     ElishMmu1Binding b={&mmu,&client,&client,TRUE};
     ElishPtOwner pt={&client,&client,&client,&client,&client,&client,&client};
     ElishBoardClient c={{sizeof(INTERFACE),1,&client,pin,drop},validate,&g,&b,&pt,
-        {&client,sendddr,readddr,lock},{&client,sendcfg,readcfg}};
+        {&client,sendddr,readddr,lock},{&client,sendcfg,readcfg},FALSE};
     ElishProviderInit(&board,&dev,&gpu);
     ElishBoardInput r={0},other={0};
     GUID direct=1;

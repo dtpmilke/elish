@@ -1,6 +1,6 @@
 #pragma once
 /* Caller pins the file for this exact PDO stack until dereference returns. */
-static NTSTATUS QueryMmu1Header(PDEVICE_OBJECT target,ElishMmu1Power *power)
+static NTSTATUS QueryMmu1Header(PDEVICE_OBJECT target,ElishMmu1Power *power,BOOLEAN discover)
 {
     static const GUID id={0xfbf4f730,0x5d06,0x4b12,{0xa3,0xe3,0x83,0xbd,0x94,0xed,0x1a,0x45}};
     if (!target || KeGetCurrentIrql()!=PASSIVE_LEVEL) return STATUS_INVALID_DEVICE_STATE;
@@ -32,13 +32,18 @@ static NTSTATUS QueryMmu1Header(PDEVICE_OBJECT target,ElishMmu1Power *power)
             result.signature==0x49554d4du && result.vote)
         ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
     if (power && status==STATUS_SUCCESS) {
-        if (result.vote==power->binding.vote &&
-            h.Context==power->binding.mmu_context) {
-            power->held=h;
-            power->pt=(ElishPtV1){result.bind,result.unbind,result.flush,result.banks,
+        if (discover) {
+            power->binding.vote=result.vote;
+            power->binding.mmu_context=h.Context;
+        }
+        const ElishPtV1 api={result.bind,result.unbind,result.flush,result.banks,
                 result.create,result.destroy,result.attach,result.detach,
                 {result.dropChild,result.address,result.parent,result.dynamicChild,
                  result.fixedChild,result.dropParent,result.base,result.length}};
+        if (result.vote==power->binding.vote && h.Context==power->binding.mmu_context &&
+            (!power->resolved_api || RtlEqualMemory(&api,power->resolved_api,sizeof(api)))) {
+            power->held=h;
+            power->pt=api;
             return STATUS_SUCCESS;
         }
         status=STATUS_DEVICE_CONFIGURATION_ERROR;

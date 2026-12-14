@@ -577,6 +577,34 @@ NTSTATUS ElishUnlinkBoard(ElishBoardLink *link)
     return status;
 }
 
+/* Compare only under a pinned board lifetime. Never overwrite the
+   published copy on restart, even if the new input looks usable. */
+static NTSTATUS ResolveBoardMmu(ElishBoardLink *link,const ElishBoardResources *r)
+{
+    const ElishPtV1 empty={0};
+    if (!r->binding || !r->owner || r->binding->pdo!=r->grant->profile->mmu1_pdo ||
+        r->binding->pdo==r->grant->profile->pdo ||
+        !RtlEqualMemory(&r->owner->expected,&empty,sizeof(empty)))
+        return STATUS_DEVICE_CONFIGURATION_ERROR;
+    ElishMmu1Binding b=*r->binding;
+    ElishPtV1 api={0};
+    NTSTATUS st=ElishResolveMmu1V1(&b,&api);
+    if (st!=STATUS_SUCCESS) return st;
+    if (link->board.resources) {
+        return b.pdo==link->identity.pdo && b.vote==link->identity.vote &&
+            b.mmu_context==link->identity.mmu_context &&
+            RtlEqualMemory(&api,&link->ptOwner.expected,sizeof(api))
+            ? STATUS_SUCCESS : STATUS_DEVICE_CONFIGURATION_ERROR;
+    }
+    link->identity=b;
+    link->ptOwner=*r->owner;
+    link->ptOwner.expected=api;
+    link->resolved=*r;
+    link->resolved.binding=&link->identity;
+    link->resolved.owner=&link->ptOwner;
+    return STATUS_SUCCESS;
+}
+
 /* Never combine grants from different owners. Prefer the established v5
    service on first start. Only NOT_SUPPORTED permits the resource path.
    On restart revalidate the original provider before reopening admission. */
@@ -610,9 +638,20 @@ NTSTATUS ElishFetchBoardGrant(ElishBoardLink *link,PDEVICE_OBJECT pdo,PDEVICE_OB
         (input.capabilities & ELISH_BOARD_NONBLOCKING_REMOVE) &&
         h.InterfaceReference && h.Context && r && r->ledger && r->ledger->lock.enter &&
         r->ledger->lock.leave && r->grant && r->grant->profile && r->grant->profile->pdo==pdo &&
-        (!link->board.resources || (link->board.resources==r && link->pin.Context==h.Context &&
+        (!link->board.resources || (link->origin==r && link->pin.Context==h.Context &&
+         ((link->board.resources==&link->resolved)==!!(input.capabilities & ELISH_BOARD_RESOLVE_MMU1)) &&
          link->pin.InterfaceReference==h.InterfaceReference &&
          link->pin.InterfaceDereference==h.InterfaceDereference))) {
+        const ElishBoardResources *origin=r;
+        if (input.capabilities & ELISH_BOARD_RESOLVE_MMU1) {
+            link->trace.mmuQueried=TRUE;
+            link->trace.mmu=ResolveBoardMmu(link,r);
+            if (link->trace.mmu!=STATUS_SUCCESS) {
+                h.InterfaceDereference(h.Context);
+                return link->trace.mmu;
+            }
+            r=&link->resolved;
+        }
         ElishDdrLock lock=r->ledger->lock;
         status=STATUS_DEVICE_BUSY;
         if (!lock.enter(lock.context)) {
@@ -624,7 +663,10 @@ NTSTATUS ElishFetchBoardGrant(ElishBoardLink *link,PDEVICE_OBJECT pdo,PDEVICE_OB
             link->trace.start=status;
             if (status==STATUS_SUCCESS) {
                 if (!link->pin.InterfaceDereference) {
+                    if (r==&link->resolved)
+                        link->board.storage.board.power.resolved_api=&link->ptOwner.expected;
                     link->pin=h;
+                    link->origin=origin;
                     retain=TRUE;
                 }
                 event.MinorFunction=IRP_MN_QUERY_INTERFACE;
@@ -640,6 +682,13 @@ NTSTATUS ElishFetchBoardGrant(ElishBoardLink *link,PDEVICE_OBJECT pdo,PDEVICE_OB
             lock.leave(lock.context);
         }
     }
-    if (!retain) h.InterfaceDereference(h.Context);
+    if (!retain) {
+        if (!link->board.resources && link->trace.mmuQueried) {
+            RtlZeroMemory(&link->resolved,sizeof(link->resolved));
+            RtlZeroMemory(&link->identity,sizeof(link->identity));
+            RtlZeroMemory(&link->ptOwner,sizeof(link->ptOwner));
+        }
+        h.InterfaceDereference(h.Context);
+    }
     return status;
 }

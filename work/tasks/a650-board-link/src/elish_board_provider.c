@@ -18,6 +18,17 @@ static int SubmitConfig(PVOID ctx,uint64_t key,BOOLEAN on)
     ElishBoardProvider *p=ctx;
     const ElishConfigService *s=&p->client->config;
     if (on && !AdmitVote(p)) return ELISH_RPMH_BUSY;
+    if (!on) {
+        /* Retain SN11/CN0 through the real zero receipt, even after STOP.
+           A cached zero from before a pending vote cannot release CX. */
+        const ElishDdrOwner *l=&p->ledger;
+        const ElishDdrService *d=&p->client->ddr;
+        uint64_t issued=UINT64_MAX,peak=UINT64_MAX;
+        if (!l->enabled || l->armed || l->transaction.token || l->clients[0].peak ||
+            l->gpu_confirmed!=l->last_token ||
+            d->read_ack(d->context,1,&issued,&peak) || issued!=l->gpu_confirmed || peak)
+            return ELISH_RPMH_BUSY;
+    }
     int rc=s->submit(s->context,key,on);
     if (rc!=ELISH_RPMH_BUSY) {
         p->configKey=key;
@@ -120,6 +131,7 @@ static NTSTATUS QueryInput(ElishBoardProvider *p,const IO_STACK_LOCATION *s)
     if (!accepted) return STATUS_DEVICE_NOT_READY;
     ElishBoardInput result={{sizeof(result),ELISH_BOARD_INPUT_VERSION,p,ProviderRef,ProviderDrop},
         &p->resources,ELISH_BOARD_NONBLOCKING_REMOVE};
+    if (p->client->resolve_mmu1) result.capabilities|=ELISH_BOARD_RESOLVE_MMU1;
     RtlCopyMemory(s->Parameters.QueryInterface.Interface,&result,sizeof(result));
     return STATUS_SUCCESS;
 }
@@ -135,7 +147,9 @@ static NTSTATUS StartProvider(ElishBoardProvider *p,const IO_STACK_LOCATION *s,c
         !c->grant || !c->grant->profile || c->grant->profile->pdo!=p->gpu ||
         !c->binding->pdo || c->binding->pdo==p->gpu ||
         c->binding->pdo!=c->grant->profile->mmu1_pdo ||
-        !c->binding->mmu_context || !c->binding->vote || !c->binding->sclck_enabled ||
+        !c->binding->sclck_enabled || c->resolve_mmu1>TRUE ||
+        (c->resolve_mmu1 ? (c->binding->mmu_context || c->binding->vote) :
+                           (!c->binding->mmu_context || !c->binding->vote)) ||
         !c->pt->context || !c->pt->pin || !c->pt->unpin || !c->pt->observe ||
         !c->pt->resolve || !c->pt->power_held || !c->pt->coherentView ||
         c->grant->sid!=ELISH_GMU_KERNEL_SID || c->grant->bank!=ELISH_GMU_KERNEL_CB ||

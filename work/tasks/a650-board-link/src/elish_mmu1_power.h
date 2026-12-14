@@ -60,6 +60,8 @@ typedef struct ElishMmu1Power {
     ElishPowerProvider rails;
     INTERFACE held;
     ElishPtV1 pt;
+    /* Resolved inputs pin this immutable copy until board retirement. */
+    const ElishPtV1 *resolved_api;
     PFILE_OBJECT file;
     PVOID cx,gx;
     BOOLEAN busy,active,ready,cx_ready,gx_ready;
@@ -74,6 +76,11 @@ typedef struct ElishMmu1Power {
 NTSTATUS ElishInitMmu1Power(ElishMmu1Power *,const ElishMmu1Binding *,
                             const ElishPowerProvider *,ElishPowerProvider *);
 NTSTATUS ElishRetireMmu1Power(ElishMmu1Power *);
+
+/* PASSIVE_LEVEL, outside the arbiter lock. The board pins and attests
+   this exact PDO and loaded image. Outputs are comparison keys only.
+   Acquisition must query again and hold the interface while in use. */
+NTSTATUS ElishResolveMmu1V1(ElishMmu1Binding *,ElishPtV1 *);
 
 /* Archived qcsmmu-hupcf v1. PnP checks signature and vote presence without calling it. */
 typedef struct ElishMmu1Header {

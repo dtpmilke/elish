@@ -146,6 +146,9 @@ NTSTATUS ElishBoardDrainLocked(ElishBoardPnp *);
    after the lower REMOVE returns. Require explicit provider opt-in. */
 #define ELISH_BOARD_INPUT_VERSION 1u
 #define ELISH_BOARD_NONBLOCKING_REMOVE 1u
+/* The owner attests the loaded v1 image and pins the exact PDO. Only
+   the consumer resolves the interface, never while holding the DDR lock. */
+#define ELISH_BOARD_RESOLVE_MMU1 2u
 static const GUID ElishBoardInputGuid =
     {0x01a270ba,0xddc0,0x7b91,{0x96,0x4b,0xe5,0x45,0xe4,0x70,0x59,0xb1}};
 typedef struct ElishBoardInput {
@@ -156,11 +159,17 @@ typedef struct ElishBoardInput {
 typedef struct ElishBoardLink {
     ElishBoardPnp board;
     INTERFACE pin;
+    const ElishBoardResources *origin;
+    ElishBoardResources resolved;
+    ElishMmu1Binding identity;
+    ElishPtOwner ptOwner;
     /* Serialized PnP diagnostic only. A zero status is meaningful only
        for a stage actually reached during this fetch. */
     struct {
         BOOLEAN directQueried,inputQueried,startCalled,grantQueried;
         NTSTATUS direct,input,start,grant;
+        BOOLEAN mmuQueried;
+        NTSTATUS mmu;
     } trace;
 } ElishBoardLink;
 typedef NTSTATUS (*ElishQueryLower)(PDEVICE_OBJECT,const GUID *,USHORT,USHORT,PINTERFACE);

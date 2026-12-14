@@ -86,9 +86,10 @@ static NTSTATUS FetchGrant(PDEVICE_OBJECT device,ElishGrantInterface *lease)
     ElishBoardLink *l=&f->link;
     NTSTATUS rc=ElishFetchBoardGrant(l,f->pdo,f->lower,f->gpu.owner.ready,QueryLower,lease);
     DbgPrintEx(DPFLTR_IHVVIDEO_ID,DPFLTR_ERROR_LEVEL,
-        "ELISH_GPU0 fetch direct=%u/%08lx input=%u/%08lx board=%u/%08lx grant=%u/%08lx rc=%08lx\n",
+        "ELISH_GPU0 fetch direct=%u/%08lx input=%u/%08lx mmu=%u/%08lx board=%u/%08lx grant=%u/%08lx rc=%08lx\n",
         (unsigned)l->trace.directQueried,(ULONG)l->trace.direct,
         (unsigned)l->trace.inputQueried,(ULONG)l->trace.input,
+        (unsigned)l->trace.mmuQueried,(ULONG)l->trace.mmu,
         (unsigned)l->trace.startCalled,(ULONG)l->trace.start,
         (unsigned)l->trace.grantQueried,(ULONG)l->trace.grant,(ULONG)rc);
     return rc;

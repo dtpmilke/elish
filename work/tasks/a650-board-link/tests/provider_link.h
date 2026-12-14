@@ -64,7 +64,18 @@ static int LinkedProvider(ElishPlatformGrant *g,ElishMmu1Binding *binding,ElishP
     c.lifetime.InterfaceReference=HoldClient;
     c.lifetime.InterfaceDereference=FreeClient;
     c.validate=ValidateClient;
-    c.grant=g; c.binding=binding; c.pt=pt;
+    ElishMmu1Binding identity=*binding;
+    ElishPtOwner unbound=*pt;
+    identity.mmu_context=NULL;
+    identity.vote=NULL;
+    RtlZeroMemory(&unbound.expected,sizeof(unbound.expected));
+    int originalQueries=queries;
+    ++identity.image_sha256[31];
+    VCHECK(ElishResolveMmu1V1(&identity,&unbound.expected)==STATUS_DEVICE_CONFIGURATION_ERROR &&
+           queries==originalQueries && !identity.vote && !unbound.expected.bind);
+    --identity.image_sha256[31];
+    c.grant=g; c.binding=&identity; c.pt=&unbound;
+    c.resolve_mmu1=TRUE;
     c.config=(ElishConfigService){&route,SubmitVote,ReadVote};
     c.ddr=(ElishDdrService){&route,HwSubmit,HwAck,g->lock};
     IO_STACK_LOCATION e={0};
@@ -79,7 +90,18 @@ static int LinkedProvider(ElishPlatformGrant *g,ElishMmu1Binding *binding,ElishP
     VCHECK(ElishProviderPnp(&lowerBoard,&e,&c)==STATUS_DEVICE_BUSY && !clientPins && !objectPins);
     hwPeak=0;
     VCHECK(!ElishProviderPnp(&lowerBoard,&e,&c) && clientPins==1 && objectPins==3);
+    int before=voteOns;
+    mode=1;
+    VCHECK(ElishFetchBoardGrant(&link,fakeMmu,&lowerDevice,FALSE,LowerQuery,&view)==STATUS_DEVICE_CONFIGURATION_ERROR);
+    VCHECK(link.trace.mmuQueried && !link.trace.startCalled && !opens && lowerBoard.references==1);
+    mode=0;
+    mockPt.flush=NULL;
+    VCHECK(ElishFetchBoardGrant(&link,fakeMmu,&lowerDevice,FALSE,LowerQuery,&view)==STATUS_DEVICE_CONFIGURATION_ERROR);
+    VCHECK(!opens && !link.board.resources && lowerBoard.references==1);
+    mockPt.flush=FlushPt;
     VCHECK(!ElishFetchBoardGrant(&link,fakeMmu,&lowerDevice,FALSE,LowerQuery,&view));
+    VCHECK(link.trace.mmuQueried && !link.trace.mmu && !opens && voteOns==before &&
+           link.identity.vote==Vote && link.ptOwner.expected.flush==FlushPt && !identity.vote);
     VCHECK(link.trace.startCalled && !link.trace.start && link.trace.grantQueried && !link.trace.grant);
     VCHECK(view.ledger==&lowerBoard.ledger && view.provider->mmu1==fakeMmu+1);
     ElishDdrBridge bridge={0};
@@ -88,15 +110,37 @@ static int LinkedProvider(ElishPlatformGrant *g,ElishMmu1Binding *binding,ElishP
     VCHECK(d.submit(d.context,1,800)==ELISH_RPMH_BUSY && !hwKey);
     LeaveVote(&route);
     ElishPowerProvider p=view.grant->power;
-    PVOID cx=NULL,mmu=NULL;
+    PVOID cx=NULL,mmu=NULL,gx=NULL;
+    const ElishGmuProvider *gp=view.provider;
+    VCHECK(!gp->pin(gp->ops.context,fakeMmu+1,5,3));
     VCHECK(!p.acquire(p.context,ElishCxF0,&cx) && received==3);
-    VCHECK(!p.acquire(p.context,ElishMmu1Active,&mmu) && mmu);
+    mode=12;
+    VCHECK(p.acquire(p.context,ElishMmu1Active,&mmu)==STATUS_DEVICE_CONFIGURATION_ERROR && !opens && !mmu);
+    mode=0;
+    mockPt.flush=DetachPage;
+    VCHECK(p.acquire(p.context,ElishMmu1Active,&mmu)==STATUS_DEVICE_CONFIGURATION_ERROR &&
+           !opens && !mmu && voteOns==before);
+    mockPt.flush=FlushPt;
+    VCHECK(!p.acquire(p.context,ElishMmu1Active,&mmu) && mmu && voteOns==before+1);
+    VCHECK(!p.acquire(p.context,ElishGxReference,&gx));
     uint64_t key=0,peak=0;
     VCHECK(!EnterVote(&route) && !d.submit(d.context,1,800));
     VCHECK(!d.read_ack(d.context,1,&key,&peak) && key==1 && peak==800);
+    LeaveVote(&route);
+    ElishA650GmuDomainMemory memory={0};
+    VCHECK(!ElishPrepareGmuDomain(&gp->ops,0,0,&memory) && live==6 && !bad);
+    VCHECK(p.release(p.context,ElishGxReference,gx)==STATUS_DEVICE_BUSY && opens==1);
+    VCHECK(!ElishReleaseGmuDomain(&memory) && !live && !tableOpen && !bad);
+    VCHECK(!EnterVote(&route));
     VCHECK(!d.submit(d.context,2,0) && !d.read_ack(d.context,1,&key,&peak) && key==2 && !peak);
     LeaveVote(&route);
-    VCHECK(!p.release(p.context,ElishMmu1Active,mmu) && !p.release(p.context,ElishCxF0,cx));
+    VCHECK(!p.release(p.context,ElishGxReference,gx));
+    VCHECK(!p.release(p.context,ElishMmu1Active,mmu));
+    --hwKey;
+    VCHECK(p.release(p.context,ElishCxF0,cx)==STATUS_DEVICE_BUSY && received==3);
+    ++hwKey;
+    VCHECK(!p.release(p.context,ElishCxF0,cx));
+    VCHECK(!gp->unpin(gp->ops.context));
     VCHECK(!EnterVote(&route) && !elish_ddr_close_locked(&bridge));
     LeaveVote(&route);
     view.header.InterfaceDereference(view.header.Context);
@@ -107,6 +151,10 @@ static int LinkedProvider(ElishPlatformGrant *g,ElishMmu1Binding *binding,ElishP
     VCHECK(!link.trace.directQueried && link.trace.inputQueried && !link.trace.startCalled && !link.trace.grantQueried);
     e.MinorFunction=IRP_MN_START_DEVICE;
     VCHECK(!ElishProviderPnp(&lowerBoard,&e,&c));
+    mockPt.flush=DetachPage;
+    VCHECK(ElishFetchBoardGrant(&link,fakeMmu,&lowerDevice,TRUE,LowerQuery,&view)==STATUS_DEVICE_CONFIGURATION_ERROR);
+    VCHECK(!opens && !link.board.online && link.ptOwner.expected.flush==FlushPt);
+    mockPt.flush=FlushPt;
     VCHECK(!ElishFetchBoardGrant(&link,fakeMmu,&lowerDevice,TRUE,LowerQuery,&view));
     e.MinorFunction=IRP_MN_REMOVE_DEVICE;
     VCHECK(!ElishProviderPnp(&lowerBoard,&e,NULL) && !queued);
@@ -114,6 +162,7 @@ static int LinkedProvider(ElishPlatformGrant *g,ElishMmu1Binding *binding,ElishP
     VCHECK(!ElishUnlinkBoard(&link) && queued==1 && retireFn && !lowerBoard.references);
     retireFn(&lowerDevice,retireCtx);
     VCHECK(!objectPins && !clientPins && !locked && !bad);
+    puts("PASS resolved MMU1 v1, API drift blocked before vote, six maps drained, stale zero retains CX");
     puts("PASS linked provider -> GPU0 grant -> CX/MMU1 -> DDR ACK -> zero -> STOP/restart/REMOVE");
     return 0;
 }

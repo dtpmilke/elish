@@ -1,7 +1,7 @@
 name: Elish provider ARM64
 on:
   push:
-    branches: [feat/elish-board-provider, feat/elish-provider-ci, feat/elish-hfi-five, feat/elish-hfi-dual]
+    branches: [feat/elish-board-provider, feat/elish-provider-ci, feat/elish-hfi-five, feat/elish-hfi-dual, feat/elish-mmu-bind]
     paths:
       - '.github/workflows/elish-provider.yml'
       - 'work/tasks/a650-board-link/src/**'

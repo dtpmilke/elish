@@ -12,6 +12,9 @@ typedef struct ElishBoardClient {
     const ElishPtOwner *pt;
     ElishDdrService ddr;
     ElishConfigService config;
+    /* validate must attest the loaded MMU1 image, PDO and clock policy
+       on each START. Leave vote, mmu_context and pt.expected empty. */
+    BOOLEAN resolve_mmu1;
 } ElishBoardClient;
 
 /* Embed in a nonpaged owner device extension. Never copy after init. */

@@ -187,7 +187,7 @@ if ($RenderOnly) {
     "PASS: ARM64 board grant publisher and SN11/CN0 transport in platform library"
     "PASS: lower ARM64 library symbols SHA256=$((Get-FileHash $providerLib).Hash)"
     $filterSymbols = Get-Content $filterMap -Raw
-    foreach ($entry in 'ElishArmLastRelease','ElishProbeMmu1V1','__imp_IoGetDeviceObjectPointer','__imp_IoGetIommuInterfaceEx') {
+    foreach ($entry in 'ElishArmLastRelease','ElishProbeMmu1V1','ElishResolveMmu1V1','__imp_IoGetDeviceObjectPointer','__imp_IoGetIommuInterfaceEx') {
         if ($filterSymbols -notmatch "\s$entry\s") {throw "Lower driver missing $entry"}
     }
     foreach ($symbol in 'DriverEntry','ElishGpu0Start','ElishGpu0Query','ElishGpu0Drain','ElishConnectPlatformLocked','ElishAnswerRuntime','ElishGpu0MatchResources','__imp_IoAttachDeviceToDeviceStackSafe') {
