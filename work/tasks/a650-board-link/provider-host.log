@@ -1,0 +1,12 @@
+normal
+PASS: A6xx profile and ring tests
+PASS: mock PnP failure, rollback, stop/restart and removal
+PASS provider: PnP rollback, MMU identity, APSS config, DDR bridge timeout/late ACK, STOP and deferred REMOVE
+PASS consumer: 6 DMA paths including partial config, late DDR, MMU offline, lost ACK after allocate/bind
+PASS query vs REMOVE: 64 rounds x 4 threads x 200 queries
+sanitized
+PASS: A6xx profile and ring tests
+PASS: mock PnP failure, rollback, stop/restart and removal
+PASS provider: PnP rollback, MMU identity, APSS config, DDR bridge timeout/late ACK, STOP and deferred REMOVE
+PASS consumer: 6 DMA paths including partial config, late DDR, MMU offline, lost ACK after allocate/bind
+PASS query vs REMOVE: 64 rounds x 4 threads x 200 queries
